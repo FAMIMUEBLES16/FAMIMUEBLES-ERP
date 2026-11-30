@@ -230,8 +230,9 @@ const currentOnlyMissingView = renderTalonarios({
 const currentOnlySummary = currentOnlyMissingView.match(/<section class="panel talonarios-summary">([\s\S]*?)<\/section>/)?.[1] || '';
 const currentOnlyHistory = currentOnlyMissingView.match(/<h3>Historial por local<\/h3>([\s\S]*?)<\/section>/)?.[1] || '';
 assert.match(currentOnlySummary, /data-talonario-id="CURRENT-2051" data-talonario-number="2052"/, 'the available-invoices summary should show missing invoices from the current range');
-assert.doesNotMatch(currentOnlySummary, /2002/, 'the available-invoices summary should not show missing invoices from a previous range');
-assert.doesNotMatch(currentOnlyHistory, /data-talonario-id="PREVIOUS-2001"/, 'the previous range should not show missing invoices in the history');
+assert.match(currentOnlySummary, /data-talonario-id="PREVIOUS-2001" data-talonario-number="2002"/, 'the available-invoices summary should also show missing invoices from previous ranges');
+assert.match(currentOnlySummary, /data-talonario-id="PREVIOUS-2001" data-talonario-number="2008"/, 'the summary should show missing numbers through the previous range last-used number');
+assert.match(currentOnlyHistory, /data-talonario-id="PREVIOUS-2001" data-talonario-number="2002"/, 'the previous range should show its missing invoices in the history');
 assert.match(currentOnlyHistory, /data-talonario-id="CURRENT-2051" data-talonario-number="2052"/, 'the current range should show its missing invoices in the history');
 assert.deepEqual(
   missingTalonarioNumbersForLocal(

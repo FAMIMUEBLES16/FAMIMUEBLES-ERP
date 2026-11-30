@@ -5198,7 +5198,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                             return
                         account_updates = []
                         purchase_updates = []
-                        entry.update({key: payload[key] for key in ("estado", "local", "supplier_name", "vendedor", "factura", "referencia", "observacion", "paymentMethod", "metodo_pago", "dueDate") if key in payload})
+                        entry.update({key: payload[key] for key in ("estado", "local", "supplier_name", "vendedor", "factura", "referencia", "observacion", "paymentMethod", "metodo_pago", "dueDate", "date", "fecha", "createdAt", "created_at") if key in payload})
                         if "items" in payload:
                             new_items = payload.get("items")
                             if not isinstance(new_items, list) or not new_items:
@@ -5276,6 +5276,9 @@ class AppHandler(SimpleHTTPRequestHandler):
                                     "amount": total,
                                     "paymentMethod": str(payload.get("paymentMethod") or payload.get("metodo_pago") or purchase.get("paymentMethod") or ""),
                                     "dueDate": str(payload.get("dueDate") or purchase.get("dueDate") or ""),
+                                    "date": str(payload.get("date") or payload.get("fecha") or payload.get("createdAt") or purchase.get("date") or ""),
+                                    "createdAt": str(payload.get("date") or payload.get("fecha") or payload.get("createdAt") or purchase.get("createdAt") or ""),
+                                    "fecha": str(payload.get("date") or payload.get("fecha") or purchase.get("fecha") or ""),
                                     "updatedAt": datetime.now(timezone.utc).isoformat(),
                                 })
                                 database.execute(
@@ -5346,8 +5349,8 @@ class AppHandler(SimpleHTTPRequestHandler):
                                 (identifier, code, description, quantity, unit_cost, subtotal, quantity),
                             )
                     updated = database.execute(
-                        "UPDATE movimientos SET estado = %s, local_origen = %s, empleado = %s, vendedor = %s, factura = %s, referencia = %s, observacion = %s, metodo_pago = %s WHERE id = %s",
-                        (str(payload.get("estado") or payload.get("status") or "COMPLETADO"), str(payload.get("local") or payload.get("local_origen") or ""), str(payload.get("supplier_name") or payload.get("supplierName") or payload.get("empleado") or ""), str(payload.get("vendedor") or ""), str(payload.get("factura") or payload.get("supplierInvoice") or ""), str(payload.get("referencia") or ""), str(payload.get("observacion") or payload.get("notes") or ""), str(payload.get("paymentMethod") or payload.get("metodo_pago") or movement["metodo_pago"] or ""), identifier),
+                        "UPDATE movimientos SET estado = %s, local_origen = %s, empleado = %s, vendedor = %s, factura = %s, referencia = %s, observacion = %s, metodo_pago = %s, fecha = %s WHERE id = %s",
+                        (str(payload.get("estado") or payload.get("status") or "COMPLETADO"), str(payload.get("local") or payload.get("local_origen") or ""), str(payload.get("supplier_name") or payload.get("supplierName") or payload.get("empleado") or ""), str(payload.get("vendedor") or ""), str(payload.get("factura") or payload.get("supplierInvoice") or ""), str(payload.get("referencia") or ""), str(payload.get("observacion") or payload.get("notes") or ""), str(payload.get("paymentMethod") or payload.get("metodo_pago") or movement["metodo_pago"] or ""), str(payload.get("date") or payload.get("fecha") or payload.get("createdAt") or movement["fecha"] or "").strip()[:10] or None, identifier),
                     ).rowcount
                     if total is not None:
                         purchase_references = {identifier}

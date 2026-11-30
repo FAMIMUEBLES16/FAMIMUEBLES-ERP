@@ -446,6 +446,14 @@ export function renderTalonarios(state) {
   const activeItems = items.filter(item => String(item.type || '').toUpperCase() === 'REMISION' && String(item.status || '').toUpperCase() === 'EN_USO' && isCurrentActiveRange(item, items));
   const sales = state?.sales || state?.ventas || [];
   const justifications = state?.talonarioJustifications || [];
+  const missingByLocal = new Map();
+  const missingForLocal = talonario => {
+    const key = localGroupKey(talonario);
+    if (!missingByLocal.has(key)) {
+      missingByLocal.set(key, missingTalonarioEntriesForLocal(talonario, items, sales, justifications));
+    }
+    return missingByLocal.get(key);
+  };
   const summaryMap = new Map();
   activeItems.forEach(item => {
     const key = localGroupKey(item);
@@ -457,8 +465,7 @@ export function renderTalonarios(state) {
     const activeRange = activeRanges[0] || item;
     const current = currentTalonarioNumber(activeRange, sales);
     const remaining = Math.max(0, Number(activeRange.endNumber) - current);
-    const missing = missingTalonarioNumbers(activeRange, sales, justifications)
-      .map(number => ({ talonarioId: String(activeRange.id), number }));
+    const missing = missingForLocal(activeRange);
     const missingHtml = missing.length ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${talonarioId}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>` : '<span class="muted">Ninguna</span>';
     const justificationsHtml = `<button type="button" class="table-action talonario-justifications-link" data-action="view-talonario-justifications" data-talonario-id="${activeRange.id}">Justificación</button>`;
     return `<tr class="${missing.length ? 'talonario-row-missing' : ''}"><td><strong>${localLabel(item)}</strong></td><td>${labelType(item.type)}</td><td>${range(activeRange)}</td><td>${current}</td><td><strong>${remaining}</strong></td><td>${missingHtml}</td><td>${justificationsHtml}</td></tr>`;
@@ -473,9 +480,7 @@ export function renderTalonarios(state) {
   const localRows = deduplicateTalonarioHistory(filteredItems.filter(item => !isCentralStore(item) && String(item.status || '').toUpperCase() !== 'ALMACENADO')).sort((left, right) => Number(right.startNumber || 0) - Number(left.startNumber || 0)).map(item => {
     const storeId = String(item.destinationName || item.storeId || 'Sin local');
     const isActiveRange = String(item.status || '').toUpperCase() === 'EN_USO' && isCurrentActiveRange(item, items);
-    const missing = isActiveRange
-      ? missingTalonarioNumbers(item, sales, justifications).map(number => ({ talonarioId: String(item.id), number }))
-      : [];
+    const missing = missingForLocal(item).filter(entry => entry.talonarioId === String(item.id));
     const missingHtml = missing.length
       ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${talonarioId}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>`
       : '<span class="muted">Ninguna</span>';
