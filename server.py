@@ -804,6 +804,43 @@ def update_purchase_payable(account, total, supplier_id, supplier_name, store_id
     return account
 
 
+def _apply_shared_entry_inventory_deltas(database, source_store, destination_store, previous_quantities, next_quantities):
+    deltas = {}
+    if source_store == destination_store:
+        for code in set(previous_quantities) | set(next_quantities):
+            difference = next_quantities.get(code, 0) - previous_quantities.get(code, 0)
+            if difference:
+                deltas[(source_store, code)] = difference
+    else:
+        for code, quantity in previous_quantities.items():
+            if quantity:
+                deltas[(source_store, code)] = deltas.get((source_store, code), 0) - quantity
+        for code, quantity in next_quantities.items():
+            if quantity:
+                deltas[(destination_store, code)] = deltas.get((destination_store, code), 0) + quantity
+
+    for (store_id, code), difference in deltas.items():
+        if difference >= 0:
+            continue
+        stock = database.execute(
+            "SELECT cantidad FROM inventarios WHERE local = %s AND codigo = %s FOR UPDATE",
+            (store_id, code),
+        ).fetchone()
+        if not stock or float(stock["cantidad"] or 0) < -difference:
+            raise ValueError(f"No hay existencias suficientes en {store_id} para trasladar el producto {code}")
+
+    for (store_id, code), difference in deltas.items():
+        result = database.execute(
+            "INSERT INTO inventarios (local, codigo, descripcion, cantidad) "
+            "SELECT %s, %s, nombre_producto, %s FROM productos WHERE codigo = %s "
+            "ON CONFLICT (local, codigo) DO UPDATE SET cantidad = inventarios.cantidad + EXCLUDED.cantidad, "
+            "actualizado = CURRENT_TIMESTAMP",
+            (store_id, code, difference, code),
+        )
+        if result.rowcount != 1:
+            raise ValueError(f"No se pudo actualizar el inventario del producto {code} en {store_id}")
+
+
 def sync_shared_entry_payable(database, tenant, identifier, previous_reference, payload, total, store_id, existing_payment_method, created_at):
     payment_method = str(payload.get("paymentMethod") or payload.get("metodo_pago") or existing_payment_method or "")
     payment_method_key = "".join(
@@ -1380,7 +1417,7 @@ def permission_target(path: str, method: str) -> tuple[str, str] | None:
         return "Nomina", action
     if path.startswith("/api/parity/conteo"):
         return "Inventario", action
-    if "/catalog/sale" in path:
+    if "/catalog/sale" in path or path == "/api/catalog/historical-sale":
         return "Ventas", action
     if "/catalog/product" in path:
         return "Productos", action
@@ -1693,15 +1730,19 @@ def _shared_catalog(database: _PostgresConnection) -> dict:
     products = [
         {"id": str(row["codigo"]).strip(), "code": str(row["codigo"]).strip(), "name": row["nombre_producto"], "reference": "", "barcode": "", "category": product_category(row["nombre_producto"]), "categoryName": product_category(row["nombre_producto"]), "cost": row["precio_compra"] or 0, "salePrice": row["precio_venta"] or 0, "minimumPrice": row["precio_minimo"] or 0, "taxRate": 0, "minimum": 3, "minStock": 3, "minimumStock": 3, "active": str(row["activo"] or "SI").upper() != "NO"}
                 for row in database.execute("""SELECT BTRIM(p.codigo) AS codigo, p.nombre_producto, p.precio_compra,
-                                     COALESCE(NULLIF(p.precio_venta, 0), (
-                                             SELECT mp.precio_unitario FROM movimiento_productos mp
-                                             JOIN movimientos m ON m.id = mp.movimiento_id
-                                             WHERE BTRIM(mp.codigo) = BTRIM(p.codigo)
-                                                 AND UPPER(COALESCE(m.tipo, '')) = 'VENTA'
-                                                 AND COALESCE(mp.precio_unitario, 0) > 0
-                                             ORDER BY m.fecha DESC, m.id DESC LIMIT 1
-                                     ), 0) AS precio_venta, p.precio_minimo, p.activo
-                                     FROM productos p ORDER BY p.nombre_producto""").fetchall()
+                                     COALESCE(NULLIF(p.precio_venta, 0), latest.precio_unitario, 0) AS precio_venta,
+                                     p.precio_minimo, p.activo
+                                     FROM productos p
+                                     LEFT JOIN (
+                                         SELECT DISTINCT ON (BTRIM(mp.codigo))
+                                                BTRIM(mp.codigo) AS codigo, mp.precio_unitario
+                                         FROM movimiento_productos mp
+                                         JOIN movimientos m ON m.id = mp.movimiento_id
+                                         WHERE UPPER(COALESCE(m.tipo, '')) = 'VENTA'
+                                           AND COALESCE(mp.precio_unitario, 0) > 0
+                                         ORDER BY BTRIM(mp.codigo), m.fecha DESC, m.id DESC
+                                     ) latest ON latest.codigo = BTRIM(p.codigo)
+                                     ORDER BY p.nombre_producto""").fetchall()
     ]
     inventory_rows = database.execute(
         "SELECT BTRIM(local) AS local, BTRIM(codigo) AS codigo, SUM(cantidad) AS cantidad FROM inventarios GROUP BY BTRIM(local), BTRIM(codigo) ORDER BY local, codigo"
@@ -1718,7 +1759,7 @@ def _shared_catalog(database: _PostgresConnection) -> dict:
     rows = database.execute(
         """
         SELECT m.id, m.fecha, COALESCE(m.local_origen, l.nombre) AS local, m.vendedor, m.cliente, m.telefono,
-               m.factura, m.metodo_pago, mp.codigo, mp.descripcion, mp.cantidad,
+               m.factura, m.metodo_pago, m.estado, mp.codigo, mp.descripcion, mp.cantidad,
                mp.precio_unitario, mp.precio_total
         FROM movimientos m
         LEFT JOIN locales l ON l.id = m.local_id
@@ -1728,7 +1769,8 @@ def _shared_catalog(database: _PostgresConnection) -> dict:
         """
     ).fetchall()
     for row in rows:
-        sale = sales_by_id.setdefault(row["id"], {"id": row["id"], "storeId": row["local"], "customerId": row["cliente"], "customer": row["cliente"], "phone": row["telefono"] or "", "invoiceNumber": row["factura"], "paymentMethod": row["metodo_pago"], "date": row["fecha"], "vendedor": row["vendedor"] or "", "total": 0, "items": []})
+        historical_no_stock = str(row["estado"] or "").upper() == "VENTA_NO_REGISTRADA"
+        sale = sales_by_id.setdefault(row["id"], {"id": row["id"], "storeId": row["local"], "customerId": row["cliente"], "customer": row["cliente"], "phone": row["telefono"] or "", "invoiceNumber": row["factura"], "paymentMethod": row["metodo_pago"], "date": row["fecha"], "vendedor": row["vendedor"] or "", "status": "VENTA_NO_REGISTRADA" if historical_no_stock else "Completada", "historicalNoStock": historical_no_stock, "inventoryEffect": not historical_no_stock, "total": 0, "items": []})
         sale["total"] += float(row["precio_total"] or 0)
         sale["items"].append({"productId": row["codigo"], "quantity": row["cantidad"], "unitPrice": row["precio_unitario"], "price": row["precio_unitario"], "name": row["descripcion"]})
     return {"stores": stores, "products": products, "inventory": inventory, "sales": list(sales_by_id.values())}
@@ -2641,6 +2683,254 @@ def _create_shared_sale(database: _PostgresConnection, payload: dict, user: dict
     return result
 
 
+def _normalize_historical_sale_payload(payload: dict) -> dict:
+    store_id = str(payload.get("storeId") or "").strip()
+    invoice_number = str(payload.get("invoiceNumber") or payload.get("number") or "").strip()
+    sale_date = str(payload.get("date") or payload.get("saleDate") or "").strip()
+    justification = payload.get("justification")
+    if not store_id or not invoice_number or not isinstance(justification, dict):
+        raise ValueError("La venta histórica requiere local, factura y justificación")
+    try:
+        number = int(invoice_number)
+        if number <= 0 or str(number) != invoice_number:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("La factura debe ser un consecutivo numérico válido") from exc
+    try:
+        datetime.strptime(sale_date, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("Selecciona la fecha original de la venta") from exc
+    talonario_id = str(justification.get("talonarioId") or payload.get("talonarioId") or "").strip()
+    justification_id = str(justification.get("id") or "").strip()
+    notes = str(justification.get("notes") or "").strip()
+    try:
+        justification_number = int(justification.get("number") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("La justificación no coincide con la factura seleccionada") from exc
+    if not talonario_id or not justification_id or justification_number != number:
+        raise ValueError("La justificación no coincide con la factura seleccionada")
+    if str(justification.get("reason") or "").upper() != "VENTA_NO_REGISTRADA" or not notes:
+        raise ValueError("La observación y el motivo Venta no registrada son obligatorios")
+    items = payload.get("items")
+    if not isinstance(items, list) or not items or len(items) > 100:
+        raise ValueError("Agrega al menos un producto a la venta histórica")
+    normalized_items = []
+    items_by_product = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Hay un producto inválido en la venta histórica")
+        product_id = str(item.get("productId") or item.get("code") or "").strip()
+        try:
+            raw_quantity = float(item.get("quantity", 0))
+            raw_price = float(item.get("unitPrice", item.get("price", 0)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("La cantidad y el valor de cada producto deben ser numéricos") from exc
+        if (
+            not product_id
+            or not __import__("math").isfinite(raw_quantity + raw_price)
+            or raw_quantity <= 0
+            or raw_quantity != int(raw_quantity)
+            or raw_price <= 0
+            or raw_price != int(raw_price)
+        ):
+            raise ValueError("Cada producto requiere cantidad entera y valor unitario positivo")
+        quantity = int(raw_quantity)
+        unit_price = int(raw_price)
+        existing = items_by_product.get(product_id)
+        if existing:
+            if existing["unitPrice"] != unit_price:
+                raise ValueError("No repitas un producto con valores unitarios diferentes")
+            existing["quantity"] += quantity
+        else:
+            normalized = {"productId": product_id, "quantity": quantity, "unitPrice": unit_price}
+            items_by_product[product_id] = normalized
+            normalized_items.append(normalized)
+    total = sum(item["quantity"] * item["unitPrice"] for item in normalized_items)
+    return {
+        "storeId": store_id,
+        "invoiceNumber": invoice_number,
+        "number": number,
+        "date": sale_date,
+        "customer": str(payload.get("customer") or "Cliente contado").strip() or "Cliente contado",
+        "paymentMethod": str(payload.get("paymentMethod") or "Sin dato").strip() or "Sin dato",
+        "saleId": str(payload.get("saleId") or payload.get("id") or "").strip(),
+        "items": normalized_items,
+        "total": total,
+        "justification": {
+            **justification,
+            "id": justification_id,
+            "talonarioId": talonario_id,
+            "number": number,
+            "reason": "VENTA_NO_REGISTRADA",
+            "notes": notes,
+        },
+    }
+
+
+def _create_historical_sale(database: _PostgresConnection, payload: dict, user: dict, handler: "AppHandler") -> dict:
+    """Records an old sale in history without changing any inventory."""
+    path = "/api/catalog/historical-sale"
+    _, cached = claim_idempotency(database, handler, payload, path)
+    if cached is not None:
+        return cached
+    sale = _normalize_historical_sale_payload(payload)
+    current_tenant = tenant_id(handler, payload)
+    justification = sale["justification"]
+    talonario_row = database.execute(
+        "SELECT data_json FROM domain_records WHERE tenant_id = ? AND collection = 'talonarios' AND id = ? FOR UPDATE",
+        (current_tenant, justification["talonarioId"]),
+    ).fetchone()
+    if not talonario_row:
+        raise ValueError("No se encontró el talonario de la factura seleccionada")
+    talonario = json.loads(talonario_row["data_json"])
+    try:
+        if sale["number"] < int(talonario["startNumber"]) or sale["number"] > int(talonario["endNumber"]):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("La factura no pertenece al rango del talonario seleccionado") from exc
+    normalize_store = lambda value: "".join(character for character in str(value or "").casefold() if character.isalnum())
+    allowed_stores = {
+        normalize_store(talonario.get("storeId")),
+        normalize_store(talonario.get("destinationName")),
+    } - {""}
+    if allowed_stores and normalize_store(sale["storeId"]) not in allowed_stores:
+        raise ValueError("El local no coincide con el talonario de la factura")
+
+    justification_rows = database.execute(
+        "SELECT id, data_json FROM domain_records WHERE tenant_id = ? AND collection = 'talonarioJustifications' FOR UPDATE",
+        (current_tenant,),
+    ).fetchall()
+    existing_justification = None
+    for row in justification_rows:
+        record = json.loads(row["data_json"])
+        if str(row["id"]) == justification["id"]:
+            existing_justification = record
+            continue
+        if (
+            str(record.get("talonarioId") or "") == justification["talonarioId"]
+            and int(record.get("number") or 0) == sale["number"]
+            and str(record.get("status") or "JUSTIFICADA").upper() == "JUSTIFICADA"
+        ):
+            raise ValueError("Este consecutivo ya tiene otra justificación")
+    if existing_justification:
+        if str(existing_justification.get("status") or "JUSTIFICADA").upper() != "JUSTIFICADA":
+            raise ValueError("La justificación ya no está activa")
+        if str(existing_justification.get("reason") or "").upper() not in {"ANULADA", "VENTA_NO_REGISTRADA"}:
+            raise ValueError("Solo se puede convertir una justificación anulada en venta histórica")
+        if existing_justification.get("historicalSaleId"):
+            raise ValueError("Esta justificación ya tiene una venta histórica asociada")
+    shared_schema = uses_shared_operational_schema(handler, payload)
+    if shared_schema:
+        enforce_user_store_proxy(user, sale["storeId"])
+        duplicate = database.execute(
+            "SELECT id FROM movimientos WHERE UPPER(COALESCE(tipo, '')) = 'VENTA' AND BTRIM(COALESCE(local_origen, '')) = BTRIM(%s) AND BTRIM(COALESCE(factura, '')) = BTRIM(%s) LIMIT 1 FOR UPDATE",
+            (sale["storeId"], sale["invoiceNumber"]),
+        ).fetchone()
+        if duplicate:
+            raise ValueError("Ya existe una venta registrada con esta factura en el local")
+        normalized_items = []
+        for item in sale["items"]:
+            product = database.execute(
+                "SELECT nombre_producto FROM productos WHERE codigo = %s AND UPPER(COALESCE(activo, 'SI')) <> 'NO'",
+                (item["productId"],),
+            ).fetchone()
+            if not product:
+                raise ValueError(f"No se encontró el producto {item['productId']} o está inactivo")
+            normalized_items.append({**item, "name": product["nombre_producto"]})
+        cursor = database.execute(
+            "INSERT INTO movimientos (tipo, estado, local_origen, empleado, vendedor, factura, cliente, metodo_pago, fecha, referencia, observacion) VALUES ('VENTA', 'VENTA_NO_REGISTRADA', %s, %s, 'Sin vendedor', %s, %s, %s, %s, %s, %s) RETURNING id",
+            (sale["storeId"], str(user.get("username") or user.get("id") or "ERP"), sale["invoiceNumber"], sale["customer"], sale["paymentMethod"], sale["date"], f"TALONARIO:{justification['talonarioId']}", justification["notes"]),
+        )
+        movement_row = cursor.fetchone()
+        if not movement_row:
+            raise RuntimeError("No se pudo guardar la venta histórica")
+        sale_id = movement_row[0]
+        for item in normalized_items:
+            database.execute(
+                "INSERT INTO movimiento_productos (movimiento_id, codigo, descripcion, cantidad, precio_unitario, precio_total, entrada, salida) VALUES (%s, %s, %s, %s, %s, %s, 0, 0)",
+                (sale_id, item["productId"], item["name"], item["quantity"], item["unitPrice"], item["quantity"] * item["unitPrice"]),
+            )
+    else:
+        sale_id = sale["saleId"]
+        if not sale_id:
+            raise ValueError("La venta histórica requiere un identificador")
+        enforce_user_store(handler, sale["storeId"])
+        if not database.execute(
+            "SELECT id FROM stores WHERE id = ? AND tenant_id = ? AND active = 1",
+            (sale["storeId"], current_tenant),
+        ).fetchone():
+            raise ValueError("El local no existe o está inactivo")
+        duplicate = database.execute(
+            "SELECT id FROM sales WHERE tenant_id = ? AND store_id = ? AND invoice_number = ? LIMIT 1 FOR UPDATE",
+            (current_tenant, sale["storeId"], sale["invoiceNumber"]),
+        ).fetchone()
+        if duplicate:
+            raise ValueError("Ya existe una venta registrada con esta factura en el local")
+        normalized_items = []
+        for item in sale["items"]:
+            product = database.execute(
+                "SELECT name FROM products WHERE tenant_id = ? AND id = ? AND active = 1",
+                (current_tenant, item["productId"]),
+            ).fetchone()
+            if not product:
+                raise ValueError(f"No se encontró el producto {item['productId']} o está inactivo")
+            normalized_items.append({**item, "name": product["name"]})
+        database.execute(
+            "INSERT INTO sales (id, tenant_id, store_id, customer_id, invoice_number, total, payment_method, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'VENTA_NO_REGISTRADA', ?)",
+            (sale_id, current_tenant, sale["storeId"], payload.get("customerId") or None, sale["invoiceNumber"], sale["total"], sale["paymentMethod"], sale["date"]),
+        )
+        for item in normalized_items:
+            database.execute(
+                "INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, tax_rate) VALUES (?, ?, ?, ?, 0)",
+                (sale_id, item["productId"], item["quantity"], item["unitPrice"]),
+            )
+
+    now = datetime.now(timezone.utc).isoformat()
+    justification_record = {
+        **(existing_justification or {}),
+        **justification,
+        "status": "JUSTIFICADA",
+        "createdAt": (existing_justification or {}).get("createdAt") or justification.get("createdAt") or now,
+        "createdBy": (existing_justification or {}).get("createdBy") or justification.get("createdBy") or user.get("username") or user.get("id") or "",
+        "updatedAt": now,
+        "historicalSaleId": str(sale_id),
+        "saleDate": sale["date"],
+        "saleTotal": sale["total"],
+        "items": normalized_items,
+        "inventoryEffect": False,
+    }
+    serialized_justification = json.dumps(justification_record, ensure_ascii=False, separators=(",", ":"))
+    database.execute(
+        "INSERT INTO domain_records (tenant_id, collection, id, data_json, version) VALUES (?, 'talonarioJustifications', ?, ?, 1) ON CONFLICT(tenant_id, collection, id) DO UPDATE SET data_json = excluded.data_json, version = domain_records.version + 1, updated_at = CURRENT_TIMESTAMP",
+        (current_tenant, justification["id"], serialized_justification),
+    )
+    audit_payload = {
+        "invoiceNumber": sale["invoiceNumber"],
+        "storeId": sale["storeId"],
+        "saleDate": sale["date"],
+        "total": sale["total"],
+        "inventoryEffect": False,
+        "justificationId": justification["id"],
+    }
+    database.execute(
+        "INSERT INTO audit_events (user_id, action, collection, record_id, data_json) VALUES (?, 'CREATE_HISTORICAL_NO_STOCK', 'sales', ?, ?)",
+        (user.get("id"), str(sale_id), json.dumps(audit_payload, ensure_ascii=False, separators=(",", ":"))),
+    )
+    result = {
+        "ok": True,
+        "id": str(sale_id),
+        "saleId": str(sale_id),
+        "total": sale["total"],
+        "date": sale["date"],
+        "historicalNoStock": True,
+        "inventoryEffect": False,
+        "items": normalized_items,
+        "justification": justification_record,
+    }
+    complete_idempotency(database, handler, payload, path, 201, result)
+    return result
+
+
 def _create_shared_purchase_entry(database: _PostgresConnection, payload: dict, user: dict, handler: "AppHandler") -> dict:
     """Recibe una compra web como entrada real visible para Telegram."""
     _, cached = claim_idempotency(database, handler, payload, "/api/shared-purchase")
@@ -3277,8 +3567,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                 products = [dict(row) for row in database.execute("SELECT id, code, name, reference, barcode, category, cost, sale_price AS salePrice, minimum_price AS minimumPrice, tax_rate AS taxRate, active FROM products WHERE tenant_id = ? ORDER BY name", (current_tenant,))]
                 inventory = [dict(row) for row in database.execute("SELECT product_id AS productId, store_id AS storeId, quantity, reserved_quantity AS reservedQuantity, minimum_quantity AS minimumQuantity FROM inventory WHERE tenant_id = ?", (current_tenant,))]
                 sales = []
-                for row in database.execute("SELECT id, store_id AS storeId, customer_id AS customerId, invoice_number AS invoiceNumber, total, payment_method AS paymentMethod, created_at AS date FROM sales WHERE tenant_id = ? ORDER BY created_at", (current_tenant,)):
+                for row in database.execute("SELECT id, store_id AS storeId, customer_id AS customerId, invoice_number AS invoiceNumber, total, payment_method AS paymentMethod, status, created_at AS date FROM sales WHERE tenant_id = ? ORDER BY created_at", (current_tenant,)):
                     sale = dict(row)
+                    sale["historicalNoStock"] = str(sale.get("status") or "").upper() == "VENTA_NO_REGISTRADA"
+                    sale["inventoryEffect"] = not sale["historicalNoStock"]
                     sale["items"] = [dict(item) for item in database.execute("SELECT sale_items.product_id AS productId, sale_items.quantity, sale_items.unit_price AS unitPrice, sale_items.unit_price AS price, sale_items.tax_rate AS taxRate, products.name FROM sale_items LEFT JOIN products ON products.id = sale_items.product_id AND products.tenant_id = ? WHERE sale_items.sale_id = ? ORDER BY sale_items.rowid", (current_tenant, sale["id"]))]
                     sales.append(sale)
             self.send_json(200, {"tenantId": current_tenant, "stores": stores, "products": products, "inventory": inventory, "sales": sales})
@@ -3420,7 +3712,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                     if _postgres_enabled() and current_tenant == DEFAULT_TENANT:
                         items = filter_report_items(_shared_catalog(database)["sales"], date_from, date_to, store_filter)
                     else:
-                        query = "SELECT id, store_id AS storeId, customer_id AS customerId, invoice_number AS invoiceNumber, total, payment_method AS paymentMethod, created_at AS date FROM sales WHERE tenant_id = ?"
+                        query = "SELECT id, store_id AS storeId, customer_id AS customerId, invoice_number AS invoiceNumber, total, payment_method AS paymentMethod, status, created_at AS date FROM sales WHERE tenant_id = ?"
                         params = [current_tenant]
                         if date_from:
                             query += " AND date(created_at) >= date(?)"
@@ -3858,7 +4150,9 @@ class AppHandler(SimpleHTTPRequestHandler):
                         FROM movimientos m
                         JOIN movimiento_productos mp ON mp.movimiento_id = m.id
                         LEFT JOIN comisiones_productos cp ON cp.codigo = mp.codigo
-                        WHERE UPPER(m.tipo) = 'VENTA' AND m.local_origen = %s AND m.fecha::date BETWEEN %s AND %s
+                        WHERE UPPER(m.tipo) = 'VENTA'
+                          AND UPPER(COALESCE(m.estado, '')) <> 'VENTA_NO_REGISTRADA'
+                          AND m.local_origen = %s AND m.fecha::date BETWEEN %s AND %s
                         GROUP BY m.vendedor ORDER BY m.vendedor
                     """, (local, start, end)).fetchall()
                     configured_employees = database.execute("SELECT nombre, nombre_venta, salario_base, local FROM empleados_nomina WHERE UPPER(COALESCE(estado, 'ACTIVO')) = 'ACTIVO' AND (COALESCE(local, '') = '' OR local = %s)", (local,)).fetchall()
@@ -4138,6 +4432,11 @@ class AppHandler(SimpleHTTPRequestHandler):
                 if talonario:
                     response["talonario"] = talonario
                 self.send_json(201, response)
+                return
+            if path == "/api/catalog/historical-sale":
+                with connection() as database:
+                    result = _create_historical_sale(database, payload, authenticated_user(self), self)
+                self.send_json(201, result)
                 return
             if path == "/api/shared-payment":
                 kind = str(payload.get("kind", "")).lower()
@@ -5196,6 +5495,9 @@ class AppHandler(SimpleHTTPRequestHandler):
                         if not entry:
                             self.send_json(404, {"error": "Entrada no encontrada"})
                             return
+                        requested_store = str(payload.get("local") or payload.get("local_origen") or entry.get("local") or "").strip()
+                        if requested_store != str(entry.get("local") or "").strip():
+                            raise ValueError("El cambio de local requiere el inventario compartido de PostgreSQL")
                         account_updates = []
                         purchase_updates = []
                         entry.update({key: payload[key] for key in ("estado", "local", "supplier_name", "vendedor", "factura", "referencia", "observacion", "paymentMethod", "metodo_pago", "dueDate", "date", "fecha", "createdAt", "created_at") if key in payload})
@@ -5294,15 +5596,41 @@ class AppHandler(SimpleHTTPRequestHandler):
                     if not movement or str(movement["tipo"] or "").upper() != "ENTRADA":
                         self.send_json(404, {"error": "Entrada no encontrada"})
                         return
-                    total = None
+                    source_store_id = str(movement["local_origen"] or "").strip()
+                    store_id = str(payload.get("local") or payload.get("local_origen") or source_store_id).strip()
+                    if not source_store_id or not store_id:
+                        raise ValueError("La entrada debe tener un local de origen y un local destino válidos")
+                    enforce_user_store_proxy(user, source_store_id)
+                    enforce_user_store_proxy(user, store_id)
+                    if store_id != source_store_id and not database.execute(
+                        "SELECT nombre FROM locales WHERE nombre = %s AND activo = TRUE",
+                        (store_id,),
+                    ).fetchone():
+                        raise ValueError("El local destino no existe o está inactivo")
+
                     account_updates = []
                     purchase_updates = []
+                    old_lines = database.execute(
+                        "SELECT codigo, cantidad, precio_unitario, precio_total FROM movimiento_productos WHERE movimiento_id = %s FOR UPDATE",
+                        (identifier,),
+                    ).fetchall()
+                    old_quantities = {}
+                    old_total = 0
+                    for line in old_lines:
+                        code = str(line["codigo"] or "")
+                        quantity = int(line["cantidad"] or 0)
+                        old_quantities[code] = old_quantities.get(code, 0) + quantity
+                        old_total += int(line["precio_total"] or (quantity * int(line["precio_unitario"] or 0)))
+
+                    total = old_total
+                    new_quantities = dict(old_quantities)
                     if "items" in payload:
                         items = payload.get("items")
                         if not isinstance(items, list) or not items:
                             raise ValueError("La compra debe tener al menos un producto")
                         normalized = []
                         new_quantities = {}
+                        total = 0
                         for item in items:
                             code = str(item.get("productId") or item.get("code") or "").strip()
                             try:
@@ -5319,40 +5647,27 @@ class AppHandler(SimpleHTTPRequestHandler):
                                 raise ValueError(f"El producto {code} no existe")
                             normalized.append((code, str(product["nombre_producto"] or code), quantity, unit_cost))
                             new_quantities[code] = new_quantities.get(code, 0) + quantity
-                        old_lines = database.execute("SELECT codigo, cantidad FROM movimiento_productos WHERE movimiento_id = %s FOR UPDATE", (identifier,)).fetchall()
-                        old_quantities = {}
-                        for line in old_lines:
-                            code = str(line["codigo"] or "")
-                            old_quantities[code] = old_quantities.get(code, 0) + int(line["cantidad"] or 0)
-                        store_id = str(movement["local_origen"] or "")
-                        enforce_user_store_proxy(user, store_id)
-                        for code in set(old_quantities) | set(new_quantities):
-                            difference = new_quantities.get(code, 0) - old_quantities.get(code, 0)
-                            if difference < 0:
-                                stock = database.execute("SELECT cantidad FROM inventarios WHERE local = %s AND codigo = %s FOR UPDATE", (store_id, code)).fetchone()
-                                if not stock or float(stock["cantidad"] or 0) < -difference:
-                                    raise ValueError(f"No hay existencias suficientes para reducir la cantidad de {code}")
-                        for code in set(old_quantities) | set(new_quantities):
-                            difference = new_quantities.get(code, 0) - old_quantities.get(code, 0)
-                            if difference:
-                                database.execute(
-                                    "INSERT INTO inventarios (local, codigo, descripcion, cantidad) SELECT %s, %s, nombre_producto, %s FROM productos WHERE codigo = %s ON CONFLICT (local, codigo) DO UPDATE SET cantidad = inventarios.cantidad + EXCLUDED.cantidad, actualizado = CURRENT_TIMESTAMP",
-                                    (store_id, code, difference, code),
-                                )
+                            total += quantity * unit_cost
+                    _apply_shared_entry_inventory_deltas(
+                        database,
+                        source_store_id,
+                        store_id,
+                        old_quantities,
+                        new_quantities,
+                    )
+                    if "items" in payload:
                         database.execute("DELETE FROM movimiento_productos WHERE movimiento_id = %s", (identifier,))
-                        total = 0
                         for code, description, quantity, unit_cost in normalized:
                             subtotal = quantity * unit_cost
-                            total += subtotal
                             database.execute(
                                 "INSERT INTO movimiento_productos (movimiento_id, codigo, descripcion, cantidad, precio_unitario, precio_total, entrada, salida) VALUES (%s, %s, %s, %s, %s, %s, %s, 0)",
                                 (identifier, code, description, quantity, unit_cost, subtotal, quantity),
                             )
                     updated = database.execute(
                         "UPDATE movimientos SET estado = %s, local_origen = %s, empleado = %s, vendedor = %s, factura = %s, referencia = %s, observacion = %s, metodo_pago = %s, fecha = %s WHERE id = %s",
-                        (str(payload.get("estado") or payload.get("status") or "COMPLETADO"), str(payload.get("local") or payload.get("local_origen") or ""), str(payload.get("supplier_name") or payload.get("supplierName") or payload.get("empleado") or ""), str(payload.get("vendedor") or ""), str(payload.get("factura") or payload.get("supplierInvoice") or ""), str(payload.get("referencia") or ""), str(payload.get("observacion") or payload.get("notes") or ""), str(payload.get("paymentMethod") or payload.get("metodo_pago") or movement["metodo_pago"] or ""), str(payload.get("date") or payload.get("fecha") or payload.get("createdAt") or movement["fecha"] or "").strip()[:10] or None, identifier),
+                        (str(payload.get("estado") or payload.get("status") or "COMPLETADO"), store_id, str(payload.get("supplier_name") or payload.get("supplierName") or payload.get("empleado") or ""), str(payload.get("vendedor") or ""), str(payload.get("factura") or payload.get("supplierInvoice") or ""), str(payload.get("referencia") or ""), str(payload.get("observacion") or payload.get("notes") or ""), str(payload.get("paymentMethod") or payload.get("metodo_pago") or movement["metodo_pago"] or ""), str(payload.get("date") or payload.get("fecha") or payload.get("createdAt") or movement["fecha"] or "").strip()[:10] or None, identifier),
                     ).rowcount
-                    if total is not None:
+                    if "items" in payload or store_id != source_store_id:
                         purchase_references = {identifier}
                         if movement["referencia"]:
                             purchase_references.add(str(movement["referencia"]))
@@ -5368,7 +5683,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                             movement["referencia"],
                             payload,
                             total,
-                            str(payload.get("local") or payload.get("local_origen") or movement["local_origen"] or ""),
+                            store_id,
                             movement["metodo_pago"],
                             movement.get("fecha") or "",
                         )
@@ -5411,22 +5726,23 @@ class AppHandler(SimpleHTTPRequestHandler):
                             ]
                             if len(invoice_matches) == 1:
                                 linked_purchases = invoice_matches
-                        if "items" in payload:
+                        if "items" in payload or store_id != source_store_id:
                             for purchase_row, purchase in linked_purchases:
-                                purchase.update({
+                                purchase_values = {
                                     "supplierId": supplier_id or purchase.get("supplierId", ""),
                                     "supplierName": supplier_name or purchase.get("supplierName", ""),
                                     "supplier_name": supplier_name or purchase.get("supplier_name", ""),
-                                    "storeId": str(movement["local_origen"] or ""),
+                                    "storeId": store_id,
+                                    "local": store_id,
                                     "supplierInvoice": invoice or purchase.get("supplierInvoice", ""),
                                     "factura": invoice or purchase.get("factura", ""),
-                                    "items": items,
-                                    "total": total,
-                                    "amount": total,
                                     "paymentMethod": str(payload.get("paymentMethod") or payload.get("metodo_pago") or purchase.get("paymentMethod") or ""),
                                     "dueDate": str(payload.get("dueDate") or purchase.get("dueDate") or ""),
                                     "updatedAt": datetime.now(timezone.utc).isoformat(),
-                                })
+                                }
+                                if "items" in payload:
+                                    purchase_values.update({"items": items, "total": total, "amount": total})
+                                purchase.update(purchase_values)
                                 database.execute(
                                     "UPDATE domain_records SET data_json = ?, version = version + 1, "
                                     "updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND collection = 'purchases' AND id = ?",

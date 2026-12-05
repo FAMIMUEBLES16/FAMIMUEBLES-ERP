@@ -1,4 +1,4 @@
-import { store } from '../data/store.js?v=20';
+import { store } from '../data/store.js?v=21';
 import { api } from '../services/api-client.js?v=20261015-large-state-timeout-v1';
 import { activeTenantId } from '../data/storage.js?v=26';
 import { showToast } from '../components/toast.js';

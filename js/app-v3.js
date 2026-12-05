@@ -6,6 +6,7 @@ async function deleteTransferRemote(transferId){if(!window.confirm('¿Eliminar e
 import { store } from './data/store.js?v=21';
 import { hydrateState, hydrateStateWithRetry, hydrateCatalog, saveState, authHeaders, activeTenantId, isStaticDeployment } from './data/storage.js?v=33';
 import { generateId } from './utils/ids.js';
+import { escapeHtml } from './utils/html.js';
 import { currentRoute, startRouter } from './router.js?v=19';
 import { navItems, navGroups } from './components/sidebar.js?v=27';
 import { showToast } from './components/toast.js';
@@ -30,7 +31,7 @@ import { renderConfiguracion } from './modules/configuracion.js?v=18';
 import { renderGastos } from './modules/gastos.js?v=19';
 import { renderGasolina } from './modules/gasolina.js?v=20261011-fuel-user-delete-v1';
 import { mergeUserSources, renderUsuarios } from './modules/usuarios.js?v=24';
-import { renderDescansos } from './modules/descansos.js?v=20261015-dom-guard-v1';
+import { renderDescansos } from './modules/descansos.js?v=20261201-store-singleton-v1';
 import { renderAuditoria, resetAuditFilters, setAuditFilters } from './modules/auditoria.js?v=28';
 import { renderTalonarios, talonarioModal, setTalonarioFilters, currentTalonarioNumber, normalizeActiveTalonarios, availableCentralTalonarios, nextAvailableCentralTalonario, configuredTalonarioOwnerLabel, configuredTalonarioOwnerMatches, talonarioSalesDocuments, justifiedTalonarioDocumentsForLocal } from './modules/talonarios.js?v=30';
 import { historicalTalonarios, historicalRecibos, storedTalonarios } from './modules/talonarios-historial.js?v=1';
@@ -1025,6 +1026,11 @@ function openPurchaseEditModal(purchase,targetCollection='purchases'){
 	const supplierOptions=suppliers.map(supplier=>`<option value="${supplier.id}" ${String(supplier.id)===String(currentSupplier?.id)?'selected':''}>${supplier.code||''} · ${supplier.name}</option>`).join('');
 	const storeId=purchase.storeId||purchase.local_id||purchase.local||'';
 	const destination=stores.find(item=>String(item.id)===String(storeId))?.name||storeId||'Sin local';
+	const availableStores=storeId&&!stores.some(item=>String(item.id)===String(storeId))?[{id:storeId,name:destination},...stores]:stores;
+	const storeOptions=availableStores.map(item=>`<option value="${escapeHtml(item.id)}" ${String(item.id)===String(storeId)?'selected':''}>${escapeHtml(item.name||item.code||item.id)}</option>`).join('');
+	const storeField=targetCollection==='entries'
+		?`<label class="input-label">Local destino<select class="field" name="storeId" required>${storeId?'':'<option value="" selected disabled>Seleccionar local</option>'}${storeOptions}</select></label>`
+		:`<p class="muted">Local destino: ${escapeHtml(destination)} · Estado: ${escapeHtml(purchase.status||purchase.estado||'RECIBIDA')}</p>`;
 	const items=Array.isArray(purchase.items)?purchase.items:[];
 	const total=Number(purchase.total ?? purchase.amount ?? purchase.valor_total ?? purchase.valor ?? items.reduce((sum,item)=>sum+Number(item.quantity||0)*Number(item.unitCost??item.price??0),0));
 	const paymentMethod=String(purchase.paymentMethod||purchase.metodo_pago||'Contado');
@@ -1042,7 +1048,7 @@ function openPurchaseEditModal(purchase,targetCollection='purchases'){
 		return `<div class="purchase-edit-line" data-purchase-edit-line="${index}"><label class="input-label">Producto<select class="field" data-purchase-edit-product>${productOptions}</select></label><div class="purchase-line-fields"><input class="field" type="number" min="1" step="1" value="${Number(item.quantity||1)}" data-purchase-edit-quantity placeholder="Cantidad"><input class="field" type="number" min="0" step="1" value="${Number(item.unitCost??item.price??0)}" data-purchase-edit-cost placeholder="Costo unitario">${targetCollection==='entries'?'':'<input class="field" type="number" min="0" step="0.01" value="'+Number(item.iva||0)+'" data-purchase-edit-iva placeholder="IVA %"><input class="field" type="number" min="0" step="0.01" value="'+Number(item.discount||0)+'" data-purchase-edit-discount placeholder="Descuento">'}</div><button type="button" class="table-action danger-text" data-action="remove-purchase-edit-line">Quitar producto</button></div>`;
 	}).join('');
 	const addLineButton=targetCollection==='entries'?'': '<button type="button" class="outline wide" data-action="add-purchase-edit-line">Agregar producto</button>';
-	$('#modal-root').innerHTML=`<div class="modal-backdrop"><form class="modal" id="purchase-edit-form"><button type="button" class="modal-close">×</button><p class="eyebrow">ABASTECIMIENTO</p><h2>Editar compra ${purchase.id}</h2><label class="input-label">Proveedor<select class="field" name="supplierId" required><option value="">Seleccionar proveedor</option>${supplierOptions}</select></label><p class="muted">Local destino: ${destination} · Estado: ${purchase.status||purchase.estado||'RECIBIDA'}</p><label class="input-label">Fecha de compra<input class="field" name="date" type="date" value="${editableDateValue(purchaseDate)}" required></label><label class="input-label">Factura proveedor<input class="field" name="supplierInvoice" value="${purchase.supplierInvoice||purchase.factura||purchase.numero_factura||''}"></label><h3>Productos y cantidades</h3><div data-purchase-edit-lines>${productRows}</div>${addLineButton}<label class="input-label">Total de la compra<input class="field" name="total" type="number" min="0" step="0.01" value="${total}" readonly required></label>${paymentFields}<p class="muted">Al guardar se actualizarán los productos, el inventario y la cuenta por pagar vinculada.</p><button class="primary wide">Guardar cambios</button></form></div>`;
+	$('#modal-root').innerHTML=`<div class="modal-backdrop"><form class="modal" id="purchase-edit-form"><button type="button" class="modal-close">×</button><p class="eyebrow">ABASTECIMIENTO</p><h2>Editar compra ${purchase.id}</h2><label class="input-label">Proveedor<select class="field" name="supplierId" required><option value="">Seleccionar proveedor</option>${supplierOptions}</select></label>${storeField}<label class="input-label">Fecha de compra<input class="field" name="date" type="date" value="${editableDateValue(purchaseDate)}" required></label><label class="input-label">Factura proveedor<input class="field" name="supplierInvoice" value="${purchase.supplierInvoice||purchase.factura||purchase.numero_factura||''}"></label><h3>Productos y cantidades</h3><div data-purchase-edit-lines>${productRows}</div>${addLineButton}<label class="input-label">Total de la compra<input class="field" name="total" type="number" min="0" step="0.01" value="${total}" readonly required></label>${paymentFields}<p class="muted">${targetCollection==='entries'?'Cambiar el local trasladará las cantidades de esta entrada. Si no hay existencias suficientes en el local actual, el cambio será rechazado sin aplicar cambios.':'Al guardar se actualizarán los productos y la cuenta por pagar vinculada.'}</p><button class="primary wide">Guardar cambios</button></form></div>`;
 	$('.modal-close').onclick=()=>$('#modal-root').innerHTML='';
 	const form=$('#purchase-edit-form');
 	const updatePaymentFields=()=>{
@@ -1089,6 +1095,12 @@ function openPurchaseEditModal(purchase,targetCollection='purchases'){
 			const values=Object.fromEntries(new FormData(event.target));
 			const supplier=suppliers.find(item=>String(item.id)===String(values.supplierId));
 			if(!supplier)throw new Error('Selecciona un proveedor válido.');
+			const selectedStoreId=targetCollection==='entries'?String(values.storeId||'').trim():String(storeId);
+			if(targetCollection==='entries'&&!selectedStoreId)throw new Error('Selecciona un local válido.');
+			if(targetCollection==='entries'&&selectedStoreId!==String(storeId)&&!window.confirm(`Cambiar el local trasladará el inventario de ${destination} a ${stores.find(item=>String(item.id)===selectedStoreId)?.name||selectedStoreId}. ¿Deseas continuar?`)){
+				saveButton.disabled=false;
+				return;
+			}
 			const updatedItems=[...form.querySelectorAll('[data-purchase-edit-line]')].map(line=>({
 				...(items[Number(line.dataset.purchaseEditLine)]||{}),
 				productId:String(line.querySelector('[data-purchase-edit-product]').value||''),
@@ -1103,7 +1115,7 @@ function openPurchaseEditModal(purchase,targetCollection='purchases'){
 				return sum+base+base*item.iva/100;
 			},0);
 			if(!Number.isFinite(amount)||amount<0)throw new Error('El total debe ser un valor válido.');
-			const updated={...purchase,supplierId:supplier.id,supplierName:supplier.name,supplier_name:supplier.name,storeId,local:purchase.local||storeId,date:values.date,createdAt:values.date,fecha:values.date,supplierInvoice:String(values.supplierInvoice||''),factura:String(values.supplierInvoice||''),paymentMethod:values.paymentMethod||purchase.paymentMethod||purchase.metodo_pago||'',metodo_pago:values.paymentMethod||purchase.paymentMethod||purchase.metodo_pago||'',dueDate:values.dueDate||purchase.dueDate||'',items:updatedItems,total:amount,amount,status:purchase.status||purchase.estado||'RECIBIDA',updatedAt:new Date().toISOString()};
+			const updated={...purchase,supplierId:supplier.id,supplierName:supplier.name,supplier_name:supplier.name,storeId:selectedStoreId,local:selectedStoreId,date:values.date,createdAt:values.date,fecha:values.date,supplierInvoice:String(values.supplierInvoice||''),factura:String(values.supplierInvoice||''),paymentMethod:values.paymentMethod||purchase.paymentMethod||purchase.metodo_pago||'',metodo_pago:values.paymentMethod||purchase.paymentMethod||purchase.metodo_pago||'',dueDate:values.dueDate||purchase.dueDate||'',items:updatedItems,total:amount,amount,status:purchase.status||purchase.estado||'RECIBIDA',updatedAt:new Date().toISOString()};
 			const source=store.collection[targetCollection]||[];
 			const purchaseReferences=new Set([purchase.id,purchase.referencia,purchase.purchaseId].filter(Boolean).map(String));
 			const existing=(store.collection.accountsPayable||[]).find(account=>purchaseReferences.has(String(account.purchaseId||'')));
@@ -2379,9 +2391,10 @@ document.addEventListener('click',event=>{const button=event.target.closest('[da
 	'edit-purchase':()=>{
 		const purchaseId = button.dataset.purchaseId;
 		if(!purchaseId)return;
-		const purchase=(store.collection.purchases||[]).find(item=>String(item.id)===String(purchaseId)) || (store.collection.entries||[]).find(item=>String(item.id)===String(purchaseId) || String(item.numero_factura || item.factura || item.compra_id || '')===String(purchaseId));
+		const sharedEntry=(store.collection.entries||[]).find(item=>String(item.id)===String(purchaseId));
+		const purchase=sharedEntry || (store.collection.purchases||[]).find(item=>String(item.id)===String(purchaseId)) || (store.collection.entries||[]).find(item=>String(item.numero_factura || item.factura || item.compra_id || '')===String(purchaseId));
 		if(!purchase)return;
-		openPurchaseEditModal(purchase,(store.collection.purchases||[]).some(item=>String(item.id)===String(purchaseId)) ? 'purchases' : 'entries');
+		openPurchaseEditModal(purchase,sharedEntry?'entries':(store.collection.purchases||[]).some(item=>String(item.id)===String(purchaseId))?'purchases':'entries');
 	}
 };if(actions[button.dataset.action])actions[button.dataset.action]();});
 document.addEventListener('click',event=>{const button=event.target.closest('[data-action="edit-sale"]');if(!button)return;setTimeout(()=>{const sale=store.collection.sales.find(item=>String(item.id)===String(button.dataset.saleId));const form=$('#sale-edit-modal');if(!sale||!form||form.querySelector('[name="items"]'))return;const input=document.createElement('input');input.type='hidden';input.name='items';input.value=JSON.stringify((sale.items||[]).map(item=>({productId:item.productId,quantity:Number(item.quantity||0),unitPrice:Number(item.unitPrice??item.price??0),price:Number(item.unitPrice??item.price??0),taxRate:Number(item.taxRate||0)})));form.append(input);const lines=document.createElement('div');lines.innerHTML='<h3>Productos</h3>'+((sale.items||[]).map((item,index)=>`<label class="input-label">Producto ${index+1}<select class="field" data-sale-product="${index}">${store.collection.products.map(product=>`<option value="${product.id}" ${product.id===item.productId?'selected':''}>${product.name}</option>`).join('')}</select><input class="field" type="number" min="1" value="${item.quantity}" data-sale-quantity="${index}" placeholder="Cantidad"><input class="field" type="number" min="0" value="${item.unitPrice??item.price??0}" data-sale-price="${index}" placeholder="Precio"></label>`).join(''));form.querySelector('button.primary')?.before(lines);const sync=()=>{const items=(sale.items||[]).map((item,index)=>({productId:$(`[data-sale-product="${index}"]`).value,quantity:Number($(`[data-sale-quantity="${index}"]`).value||0),unitPrice:Number($(`[data-sale-price="${index}"]`).value||0),price:Number($(`[data-sale-price="${index}"]`).value||0),taxRate:Number(item.taxRate||0)}));input.value=JSON.stringify(items);};form.addEventListener('input',sync);form.addEventListener('change',sync);},0);});
@@ -2523,6 +2536,11 @@ document.addEventListener('click',event=>{
 	if(button.dataset.action==='send-talonario')openTalonarioModal(button.dataset.talonarioId);
 	if(button.dataset.action==='justify-talonario-number')openTalonarioJustificationModal(button.dataset.talonarioId,button.dataset.talonarioNumber);
 	if(button.dataset.action==='view-talonario-justifications')openTalonarioJustificationsModal(button.dataset.talonarioId);
+	if(button.dataset.action==='convert-talonario-justification'){
+		const justification=(store.collection.talonarioJustifications||[]).find(item=>String(item.id)===String(button.dataset.justificationId));
+		const talonario=(store.collection.talonarios||[]).find(item=>String(item.id)===String(button.dataset.talonarioId));
+		if(justification&&talonario)openTalonarioJustificationForm(talonario,button.dataset.talonarioNumber,justification);
+	}
 });
 document.addEventListener('submit',async event=>{
 	if(event.target.id!=='talonario-form')return;
@@ -2896,9 +2914,7 @@ async function boot() {
 	}
 	store.state = normalized;
 	store.collection.demoMode = false;
-	hydrateUsers(store.state).then(() => {
-		if (currentRoute() === 'usuarios') render();
-	}).catch(error => console.warn('No se pudieron actualizar los usuarios:', error.message));
+	await hydrateUsers(store.state);
 	await permissionsPromise;
 	try{await store.save({notify:false});}
 	catch(error){
@@ -3374,17 +3390,73 @@ async function seedConfiguredTalonariosActivos(){
 function openTalonarioJustificationModal(talonarioId, number){
 	const talonario=(store.collection.talonarios||[]).find(item=>String(item.id)===String(talonarioId));
 	if(!talonario)return;
-	$('#modal-root').innerHTML=`<div class="modal-backdrop"><form class="modal" id="talonario-justification-form"><button type="button" class="modal-close">×</button><p class="eyebrow">CONTROL DE CONSECUTIVOS</p><h2>Justificar ${Number(number).toLocaleString('es-CO')}</h2><p class="muted">${String(talonario.destinationName||talonario.storeId||'Sin local')} · ${String(talonario.type||'REMISION')}</p><input type="hidden" name="talonarioId" value="${talonario.id}"><input type="hidden" name="number" value="${number}"><label class="input-label">Motivo<select class="field" name="reason" required><option value="ANULADA">Anulada</option><option value="DANADA">Dañada</option><option value="PERDIDA">Perdida</option><option value="ERROR_DIGITACION">Error de digitación</option><option value="NO_UTILIZADA">No utilizada</option><option value="OTRO">Otro</option></select></label><label class="input-label">Observación<textarea class="field" name="notes" rows="3" required></textarea></label><button class="primary wide">Guardar justificación</button></form></div>`;
+	openTalonarioJustificationForm(talonario, number, null);
+}
+function openTalonarioJustificationForm(talonario, number, existing){
+	const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+	const products=(store.collection.products||[]).filter(product=>product.active!==false&&Number(product.active)!==0&&String(product.status||'').toUpperCase()!=='INACTIVO');
+	const productOptions=products.map(product=>`<option value="${escapeHtml(product.id||product.code)}">${escapeHtml(product.name||product.nombre||product.code||product.id)} · ${escapeHtml(product.code||product.id)}</option>`).join('');
+	const initialReason=existing&&String(existing.reason||'').toUpperCase()==='ANULADA'&&/venta\s+no\s+registrada/i.test(String(existing.notes||''))?'VENTA_NO_REGISTRADA':String(existing?.reason||'ANULADA').toUpperCase();
+	$('#modal-root').innerHTML=`<div class="modal-backdrop"><form class="modal" id="talonario-justification-form" data-existing-justification-id="${escapeHtml(existing?.id||'')}"><button type="button" class="modal-close">×</button><p class="eyebrow">CONTROL DE CONSECUTIVOS</p><h2>${existing?'Convertir justificación':'Justificar'} ${Number(number).toLocaleString('es-CO')}</h2><p class="muted">${escapeHtml(talonario.destinationName||talonario.storeId||'Sin local')} · ${escapeHtml(talonario.type||'REMISION')}</p><input type="hidden" name="talonarioId" value="${escapeHtml(talonario.id)}"><input type="hidden" name="number" value="${escapeHtml(number)}"><label class="input-label">Motivo<select class="field" name="reason" required><option value="ANULADA" ${initialReason==='ANULADA'?'selected':''}>Anulada</option><option value="VENTA_NO_REGISTRADA" ${initialReason==='VENTA_NO_REGISTRADA'?'selected':''}>Venta no registrada (histórica)</option><option value="DANADA" ${initialReason==='DANADA'?'selected':''}>Dañada</option><option value="PERDIDA" ${initialReason==='PERDIDA'?'selected':''}>Perdida</option><option value="ERROR_DIGITACION" ${initialReason==='ERROR_DIGITACION'?'selected':''}>Error de digitación</option><option value="NO_UTILIZADA" ${initialReason==='NO_UTILIZADA'?'selected':''}>No utilizada</option><option value="OTRO" ${initialReason==='OTRO'?'selected':''}>Otro</option></select></label><label class="input-label">Observación<textarea class="field" name="notes" rows="3" required>${escapeHtml(existing?.notes||'')}</textarea></label><section data-historical-sale-fields hidden><p class="muted">Se guardará en el historial con la fecha original y sin modificar las existencias.</p><label class="input-label">Fecha original de la venta<input class="field" type="date" name="saleDate"></label><label class="input-label">Cliente (opcional)<input class="field" name="customer" maxlength="160" placeholder="Cliente contado"></label><label class="input-label">Medio de pago<input class="field" name="paymentMethod" maxlength="80" placeholder="Sin dato"></label><label class="input-label">Buscar producto<select class="field" name="productSearch"><option value="">Selecciona un producto</option>${productOptions}</select></label><div class="detail-grid"><label class="input-label">Cantidad<input class="field" name="productQuantity" type="number" min="1" step="1" value="1"></label><label class="input-label">Valor unitario<input class="field" name="productUnitPrice" type="number" min="1" step="1"></label></div><button type="button" class="secondary" data-add-historical-product>Agregar producto</button><div data-historical-sale-items></div><strong data-historical-sale-total>Total: $0</strong></section><button class="primary wide" data-submit-justification>${initialReason==='VENTA_NO_REGISTRADA'?'Registrar venta histórica':'Guardar justificación'}</button></form></div>`;
 	$('.modal-close').onclick=()=>$('#modal-root').innerHTML='';
+	setupHistoricalSaleForm($('#talonario-justification-form'));
+	if(initialReason==='VENTA_NO_REGISTRADA')$('#talonario-justification-form [data-historical-sale-fields]').hidden=false;
+}
+function setupHistoricalSaleForm(form){
+	const fields=form.querySelector('[data-historical-sale-fields]');
+	const reason=form.elements.reason;
+	const rows=form.querySelector('[data-historical-sale-items]');
+	const total=form.querySelector('[data-historical-sale-total]');
+	const submit=form.querySelector('[data-submit-justification]');
+	const productSelect=form.elements.productSearch;
+	const availableProducts=[...productSelect.options].slice(1).map(option=>({id:option.value,label:option.textContent}));
+	const productFilter=document.createElement('input');
+	productFilter.type='search';productFilter.className='field';productFilter.placeholder='Escribe nombre o código del producto';productFilter.setAttribute('aria-label','Buscar producto');
+	productSelect.before(productFilter);
+	productFilter.addEventListener('input',()=>{
+		const query=productFilter.value.trim().toLocaleLowerCase();
+		productSelect.replaceChildren(new Option('Selecciona un producto',''));
+		availableProducts.filter(product=>product.label.toLocaleLowerCase().includes(query)).forEach(product=>productSelect.add(new Option(product.label,product.id)));
+	});
+	let items=[];
+	const renderItems=()=>{
+		form.dataset.historicalItems=JSON.stringify(items);
+		rows.innerHTML=items.length?`<div class="table-wrap"><table><thead><tr><th>Producto</th><th>Cantidad</th><th>Valor unitario</th><th>Subtotal</th><th></th></tr></thead><tbody>${items.map((item,index)=>`<tr><td>${String(item.name).replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]))}</td><td>${item.quantity}</td><td>${money(item.unitPrice)}</td><td>${money(item.quantity*item.unitPrice)}</td><td><button type="button" class="table-action danger-text" data-remove-historical-product="${index}">Quitar</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Agrega los productos incluidos en la factura.</p>';
+		total.textContent=`Total: ${money(items.reduce((sum,item)=>sum+item.quantity*item.unitPrice,0))}`;
+	};
+	const syncReason=()=>{const isHistorical=reason.value==='VENTA_NO_REGISTRADA';fields.hidden=!isHistorical;submit.textContent=isHistorical?'Registrar venta histórica':'Guardar justificación';};
+	reason.addEventListener('change',syncReason);
+	form.querySelector('[data-add-historical-product]').addEventListener('click',()=>{
+		const productId=String(form.elements.productSearch.value||'');
+		const product=(store.collection.products||[]).find(item=>String(item.id||item.code)===productId);
+		const quantity=Number(form.elements.productQuantity.value);
+		const unitPrice=Number(form.elements.productUnitPrice.value||product?.salePrice||product?.price||product?.precio_venta||0);
+		if(!product||!Number.isInteger(quantity)||quantity<1||!Number.isInteger(unitPrice)||unitPrice<1){showToast('Selecciona un producto e indica cantidad y valor unitario válidos.','error');return;}
+		const existing=items.find(item=>item.productId===productId&&item.unitPrice===unitPrice);
+		if(existing)existing.quantity+=quantity;
+		else items.push({productId,quantity,unitPrice,name:String(product.name||product.nombre||product.code||product.id)});
+		form.elements.productSearch.value='';
+		form.elements.productQuantity.value='1';
+		form.elements.productUnitPrice.value='';
+		renderItems();
+	});
+	rows.addEventListener('click',event=>{
+		const button=event.target.closest('[data-remove-historical-product]');
+		if(!button)return;
+		items.splice(Number(button.dataset.removeHistoricalProduct),1);
+		renderItems();
+	});
+	syncReason();
+	renderItems();
 }
 function openTalonarioJustificationsModal(talonarioId){
 	const talonario=(store.collection.talonarios||[]).find(item=>String(item.id)===String(talonarioId));
 	if(!talonario)return showToast('No se encontro el talonario para consultar sus justificaciones.','error');
 	const escapeHtml=value=>String(value??'-').replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
-	const reasonLabels={ANULADA:'Anulada',DANADA:'Dañada',PERDIDA:'Perdida',ERROR_DIGITACION:'Error de digitación',NO_UTILIZADA:'No utilizada',OTRO:'Otro'};
+	const reasonLabels={ANULADA:'Anulada',VENTA_NO_REGISTRADA:'Venta no registrada',DANADA:'Dañada',PERDIDA:'Perdida',ERROR_DIGITACION:'Error de digitación',NO_UTILIZADA:'No utilizada',OTRO:'Otro'};
 	const documents=justifiedTalonarioDocumentsForLocal(talonario,store.collection.talonarios||[],store.collection.talonarioJustifications||[]);
 	const entries=documents.length
-		?`<div class="talonario-justifications-list">${documents.map(document=>`<article class="talonario-justification-entry"><div class="talonario-justification-heading"><strong>${Number(document.number).toLocaleString('es-CO')}</strong><span>${escapeHtml(reasonLabels[document.reason.toUpperCase()]||document.reason||'Sin motivo')}</span></div><p>${escapeHtml(document.notes||'Sin observación')}</p></article>`).join('')}</div>`
+		?`<div class="talonario-justifications-list">${documents.map(document=>{const record=(store.collection.talonarioJustifications||[]).find(item=>String(item.talonarioId)===String(document.talonarioId)&&Number(item.number)===Number(document.number));const canConvert=record&&String(record.reason||'').toUpperCase()==='ANULADA'&&/venta\s+no\s+registrada/i.test(String(record.notes||''))&&!record.historicalSaleId;return `<article class="talonario-justification-entry"><div class="talonario-justification-heading"><strong>${Number(document.number).toLocaleString('es-CO')}</strong><span>${escapeHtml(reasonLabels[document.reason.toUpperCase()]||document.reason||'Sin motivo')}</span></div><p>${escapeHtml(document.notes||'Sin observación')}</p>${canConvert?`<button type="button" class="table-action" data-action="convert-talonario-justification" data-justification-id="${escapeHtml(record.id)}" data-talonario-id="${escapeHtml(record.talonarioId)}" data-talonario-number="${Number(record.number)}">Registrar venta histórica</button>`:''}</article>`;}).join('')}</div>`
 		:'<p class="muted">No hay consecutivos justificados para este local.</p>';
 	$('#modal-root').innerHTML=`<div class="modal-backdrop"><section class="modal talonario-justifications-modal" role="dialog" aria-modal="true" aria-labelledby="talonario-justifications-title"><button type="button" class="modal-close" aria-label="Cerrar">×</button><p class="eyebrow">CONTROL DE CONSECUTIVOS</p><h2 id="talonario-justifications-title">Justificaciones</h2><p class="muted">${escapeHtml(talonario.destinationName||talonario.storeId||'Sin local')} · ${escapeHtml(talonario.type||'REMISION')}</p>${entries}</section></div>`;
 	$('.modal-close').onclick=()=>$('#modal-root').innerHTML='';
@@ -3394,9 +3466,42 @@ async function saveTalonarioJustification(form){
 	const number=Number(values.number);
 	if(!Number.isInteger(number)||!String(values.notes||'').trim())throw new Error('El motivo y la observacion son obligatorios.');
 	if(!Array.isArray(store.collection.talonarioJustifications))store.collection.talonarioJustifications=[];
-	const existing=store.collection.talonarioJustifications.find(item=>String(item.talonarioId)===String(values.talonarioId)&&Number(item.number)===number&&String(item.status||'').toUpperCase()==='JUSTIFICADA');
+	const existing=store.collection.talonarioJustifications.find(item=>String(item.talonarioId)===String(values.talonarioId)&&Number(item.number)===number&&String(item.status||'JUSTIFICADA').toUpperCase()==='JUSTIFICADA');
+	if(String(values.reason)==='VENTA_NO_REGISTRADA'){
+		await saveHistoricalTalonarioSale(form,values,existing);
+		return;
+	}
 	if(existing)throw new Error('Este consecutivo ya tiene una justificacion.');
 	const justification={id:generateId('TJU',store.collection.talonarioJustifications),talonarioId:String(values.talonarioId),number,reason:String(values.reason),notes:String(values.notes).trim(),status:'JUSTIFICADA',createdAt:new Date().toISOString(),createdBy:'USR-00001'};
 	await persistDomainRecord('talonarioJustifications',justification);
-	store.collection.talonarioJustifications.push(justification);await store.save({notify:false});$('#modal-root').innerHTML='';render();showToast('Consecutivo justificado correctamente.');
+	store.collection.talonarioJustifications.push(justification);if(isStaticDeployment())await store.save({notify:false});$('#modal-root').innerHTML='';render();showToast('Consecutivo justificado correctamente.');
+}
+async function saveHistoricalTalonarioSale(form,values,existing){
+	const items=JSON.parse(form.dataset.historicalItems||'[]');
+	if(!String(values.saleDate||'').trim())throw new Error('Selecciona la fecha original de la venta.');
+	if(!items.length)throw new Error('Agrega al menos un producto a la venta histórica.');
+	if(existing&&String(existing.reason||'').toUpperCase()!=='ANULADA'&&String(existing.reason||'').toUpperCase()!=='VENTA_NO_REGISTRADA')throw new Error('Solo puedes convertir una justificación anulada en venta histórica.');
+	if(existing?.historicalSaleId)throw new Error('Esta justificación ya tiene una venta histórica asociada.');
+	const justification={...(existing||{}),id:existing?.id||generateId('TJU',store.collection.talonarioJustifications),talonarioId:String(values.talonarioId),number:Number(values.number),reason:'VENTA_NO_REGISTRADA',notes:String(values.notes).trim(),status:'JUSTIFICADA',createdAt:existing?.createdAt||new Date().toISOString(),createdBy:existing?.createdBy||JSON.parse(localStorage.getItem('famimuebles-user')||'{}').username||'usuario'};
+	const saleId=generateId('VEN',store.collection.sales||[]);
+	const talonario=(store.collection.talonarios||[]).find(item=>String(item.id)===String(values.talonarioId));
+	const talonarioStore=String(talonario?.destinationName||talonario?.storeId||'');
+	const matchingStore=(store.collection.stores||[]).find(candidate=>[candidate.id,candidate.code,candidate.name].some(value=>String(value||'').trim()===talonarioStore.trim()));
+	const payload={id:saleId,saleId,requestId:saleId,tenantId:activeTenantId(),storeId:String(matchingStore?.id||talonarioStore),invoiceNumber:String(values.number),date:String(values.saleDate),customer:String(values.customer||'Cliente contado').trim()||'Cliente contado',paymentMethod:String(values.paymentMethod||'Sin dato').trim()||'Sin dato',items,justification};
+	const response=await api.post('/api/catalog/historical-sale',payload,{headers:{'X-Tenant-ID':activeTenantId(),'Idempotency-Key':saleId}});
+	if(!response?.saleId)throw new Error('El servidor no confirmó el registro de la venta histórica.');
+	const savedJustification=response.justification||{...justification,historicalSaleId:String(response.saleId),saleDate:response.date||payload.date,saleTotal:response.total,items:response.items||items,inventoryEffect:false};
+	const justificationIndex=store.collection.talonarioJustifications.findIndex(item=>String(item.id)===String(savedJustification.id));
+	if(justificationIndex===-1)store.collection.talonarioJustifications.push(savedJustification);
+	else store.collection.talonarioJustifications[justificationIndex]=savedJustification;
+	const saleItems=(response.items||items).map(item=>({...item,price:item.unitPrice??item.price,subtotal:Number(item.quantity||0)*Number(item.unitPrice??item.price??0)}));
+	store.collection.sales=upsertSaleRecord(store.collection.sales,{
+		id:String(response.id||response.saleId),storeId:payload.storeId,invoiceNumber:payload.invoiceNumber,
+		customer:payload.customer,seller:'Sin vendedor',vendedor:'Sin vendedor',date:String(response.date||payload.date),
+		paymentMethod:payload.paymentMethod,total:Number(response.total??saleItems.reduce((sum,item)=>sum+item.subtotal,0)),
+		status:'VENTA_NO_REGISTRADA',historicalNoStock:true,inventoryEffect:false,items:saleItems,
+	});
+	$('#modal-root').innerHTML='';
+	render();
+	showToast('Venta histórica registrada en el historial sin descontar inventario.');
 }
