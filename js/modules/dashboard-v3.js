@@ -80,6 +80,8 @@ function getPaymentColor(label) {
 }
 
 const safeNumber = value => Number.isFinite(Number(value)) ? Number(value) : 0;
+const cancelledSaleStatuses = new Set(['ANULADA', 'ANULADO', 'CANCELADA', 'CANCELADO', 'CANCELLED', 'CANCELED', 'VOID', 'VOIDED']);
+const dashboardSales = sales => normalizeSales(sales).filter(sale => !cancelledSaleStatuses.has(String(sale.status).trim().toUpperCase()));
 const saleDate = sale => sale.date || sale.fecha || sale.createdAt || '';
 const sellerValue = sale => sale.seller || sale.vendedor || sale.empleado || sale.usuario || sale.userName || sale.user || sale.createdBy || sale.created_by || sale.userId || sale.usuario_id || '';
 const sellerName = (data, sale) => { const value = sellerValue(sale); const user = (data.users || []).find(item => String(item.id) === String(value) || String(item.username) === String(value)); return canonicalSellerName(user?.name || user?.username || value); };
@@ -87,7 +89,7 @@ const sellerRanking = (data, currentDay = calendarDate()) => {
   const ranking = new Map();
   const targetDate = currentDay || calendarDate();
   const selector = currentDay === null ? 'all' : typeof currentDay === 'string' && currentDay.length >= 10 ? 'exact' : 'month';
-  normalizeSales(data.sales || data.ventas || [])
+  dashboardSales(data.sales || data.ventas || [])
     .filter(sale => {
       if (selector === 'all') return true;
       const saleDateValue = calendarDate(saleDate(sale));
@@ -142,11 +144,21 @@ function buildLegendRows(items) {
   }).join('');
 }
 
-function buildGrowthLabel(currentValue, previousValue = 0) {
-  if (!previousValue) return currentValue > 0 ? '↑ +100%' : '↑ 0%';
-  const growth = ((currentValue - previousValue) / previousValue) * 100;
-  const sign = growth >= 0 ? '+' : '';
-  return `↑ ${sign}${Math.round(growth)}%`;
+export function growthIndicator(currentValue, previousValue = 0) {
+  const current = safeNumber(currentValue);
+  const previous = safeNumber(previousValue);
+  if (previous === 0) {
+    return current > 0
+      ? { label: 'Nuevo', color: '#16A34A' }
+      : { label: '0%', color: '#64748B' };
+  }
+  const growth = ((current - previous) / Math.abs(previous)) * 100;
+  const direction = growth > 0 ? '↑' : growth < 0 ? '↓' : '→';
+  const sign = growth > 0 ? '+' : '';
+  return {
+    label: `${direction} ${sign}${Math.round(growth)}%`,
+    color: growth > 0 ? '#16A34A' : growth < 0 ? '#DC2626' : '#64748B',
+  };
 }
 
 function getSellerAvatar(name, palette = CHART_COLORS) {
@@ -173,17 +185,18 @@ function periodSales(sales, period, today = calendarDate()) {
 }
 
 export function filterDashboardSalesByStore(sales = [], store = 'all', stores = []) {
-  return filterSales(normalizeSales(sales), { store, stores });
+  return filterSales(dashboardSales(sales), { store, stores });
 }
 
 export function monthToDateSalesComparison(sales = [], today = calendarDate()) {
+  const includedSales = dashboardSales(sales);
   const currentMonthStart = `${today.slice(0, 7)}-01`;
   const previousMonthEnd = shiftCalendarDate(currentMonthStart, -1);
   const previousMonthDays = Number(previousMonthEnd.slice(8, 10));
   const previousMonthStart = shiftCalendarDate(previousMonthEnd, -(previousMonthDays - 1));
   const elapsedDays = Number(today.slice(8, 10));
   const previousPeriodEnd = shiftCalendarDate(previousMonthStart, Math.min(elapsedDays, previousMonthDays) - 1);
-  const sumPeriod = (start, end) => sales
+  const sumPeriod = (start, end) => includedSales
     .filter(sale => {
       const date = calendarDate(saleDate(sale));
       return date >= start && date <= end;
@@ -219,7 +232,7 @@ function escapeHtml(value) {
 
 function generateCharts(data = {}) {
   const today = calendarDate();
-  const sales = normalizeSales(data.sales || data.ventas || []);
+  const sales = dashboardSales(data.sales || data.ventas || []);
   const stores = data.stores || [];
   const comparison = monthToDateSalesComparison(sales, today);
   const storeOptions = stores.map(store => {
@@ -265,7 +278,7 @@ function generateCharts(data = {}) {
           <span class="chart-summary-label">Total ventas</span>
           <strong id="storeSummaryValue" class="chart-summary-value">$ 0</strong>
         </div>
-        <span id="storeSummaryGrowth" class="chart-summary-growth">↑ 0%</span>
+        <span id="storeSummaryGrowth" class="chart-summary-growth">0%</span>
       </div>
     </div>
     <div class="chart-card chart-card-small dashboard-chart-card">
@@ -273,8 +286,8 @@ function generateCharts(data = {}) {
         <div class="dashboard-card-title-wrap">
           <span class="chart-header-icon payment">💳</span>
           <div>
-            <h3>Métodos de pago</h3>
-            <p>Distribución de pagos recibidos</p>
+            <h3>Ventas por forma de pago</h3>
+            <p>Valor de ventas agrupado por forma de pago</p>
           </div>
         </div>
         ${periodOptions()}
@@ -285,10 +298,10 @@ function generateCharts(data = {}) {
       </div>
       <div class="chart-summary payment-summary">
         <div>
-          <span class="chart-summary-label">Total pagos</span>
+          <span class="chart-summary-label">Total ventas</span>
           <strong id="paymentSummaryValue" class="chart-summary-value">$ 0</strong>
         </div>
-        <span id="paymentSummaryGrowth" class="chart-summary-growth">↑ 0%</span>
+        <span id="paymentSummaryGrowth" class="chart-summary-growth">0%</span>
       </div>
     </div>
     <div class="chart-card chart-card-small dashboard-chart-card seller-card">
@@ -311,7 +324,7 @@ function generateCharts(data = {}) {
           <span class="chart-summary-label">Total ventas</span>
           <strong id="sellerSummaryValue" class="chart-summary-value">$ 0</strong>
         </div>
-        <span id="sellerSummaryGrowth" class="chart-summary-growth">↑ 0%</span>
+        <span id="sellerSummaryGrowth" class="chart-summary-growth">0%</span>
       </div>
     </div>
     <div class="chart-card chart-card-small seller-ranking-panel">
@@ -352,16 +365,29 @@ function renderChartSummary(containerId, total, previousValue, label = 'Total ve
   const element = document.getElementById(containerId);
   if (!element) return;
   const value = safeNumber(total)
-  const growth = buildGrowthLabel(value, safeNumber(previousValue));
+  const growth = growthIndicator(value, safeNumber(previousValue));
   const content = element;
   content.textContent = `${money(value)}`;
   const growthEl = document.getElementById(containerId.replace('Value', 'Growth'));
-  if (growthEl) growthEl.textContent = growth;
+  if (growthEl) {
+    growthEl.textContent = growth.label;
+    growthEl.style.color = growth.color;
+  }
 }
 
 function initCharts(data) {
   setTimeout(() => {
-    if (!window.Chart) return;
+    if (!window.Chart) {
+      if (typeof document === 'undefined') return;
+      document.querySelectorAll('.dashboard-charts canvas').forEach(canvas => {
+        const fallback = document.createElement('p');
+        fallback.className = 'chart-unavailable';
+        fallback.setAttribute('role', 'status');
+        fallback.textContent = 'No se pudieron cargar las gráficas. Los indicadores y totales numéricos siguen disponibles.';
+        canvas.replaceWith(fallback);
+      });
+      return;
+    }
     const baseOptions = { responsive:true, maintainAspectRatio:false, animation:{duration:900}, interaction:{mode:'index',intersect:false}, plugins:{legend:{display:false,labels:{usePointStyle:true,boxWidth:8,padding:14,font:{size:10}}}, tooltip:{mode:'index',intersect:false,callbacks:{title:items => items[0]?.label || '',label:context => `${context.dataset.label || context.label || ''}: ${context.dataset.yAxisID === 'transactions' ? `${context.parsed.y} transacciones` : money(context.parsed.y ?? context.parsed ?? 0)}`}}} };
     const today = calendarDate();
     const currentMonthStart = `${today.slice(0, 7)}-01`;
@@ -371,7 +397,7 @@ function initCharts(data) {
     const previousMonthDaysInMonth = Number(previousMonthEnd.slice(8, 10));
     const previousMonthStart = shiftCalendarDate(previousMonthEnd, -(previousMonthDaysInMonth - 1));
     const previousMonthDays = currentMonthDays.map((_, i) => shiftCalendarDate(previousMonthStart, Math.min(i, previousMonthDaysInMonth - 1)));
-    const allSales = normalizeSales(data.sales || data.ventas || []);
+    const allSales = dashboardSales(data.sales || data.ventas || []);
     const renderMainSalesChart = (store = 'all') => {
       const selectedSales = filterDashboardSalesByStore(allSales, store, data.stores || []);
       const salesByDay = currentMonthDays.map(day => selectedSales
@@ -420,21 +446,29 @@ function initCharts(data) {
     };
     const renderPeriod = (period, target = 'all') => {
       const filteredSales = periodSales(allSales, period, today);
-      const previousStart = period === 'today' ? shiftCalendarDate(today, -1) : period === 'week' ? shiftCalendarDate(today, -13) : shiftCalendarDate(`${today.slice(0, 7)}-01`, -1);
-      const previousSales = period === 'month'
-        ? allSales.filter(sale => calendarDate(saleDate(sale)).startsWith(previousStart.slice(0, 7)))
-        : allSales.filter(sale => calendarDate(saleDate(sale)) >= previousStart && calendarDate(saleDate(sale)) < (period === 'today' ? today : shiftCalendarDate(today, -6)));
+      const currentStart = period === 'today' ? today : period === 'week' ? shiftCalendarDate(today, -6) : `${today.slice(0, 7)}-01`;
+      const monthComparison = period === 'month' ? monthToDateSalesComparison(allSales, today) : null;
+      const previousEnd = monthComparison?.previousPeriodEnd || shiftCalendarDate(currentStart, -1);
+      const previousStart = period === 'today' ? previousEnd : period === 'week' ? shiftCalendarDate(previousEnd, -6) : monthComparison.previousPeriodStart;
+      const previousSales = allSales.filter(sale => {
+        const date = calendarDate(saleDate(sale));
+        return date >= previousStart && date <= previousEnd;
+      });
       const previousTotal = previousSales.reduce((sum, sale) => sum + safeNumber(sale.total), 0);
       if (target === 'all' || target === 'store') {
       const storeTotals = (data.stores || []).map(store => filteredSales.filter(sale => String(sale.storeId) === String(store.id)).reduce((sum, sale) => sum + safeNumber(sale.total), 0));
       const storeTotal = storeTotals.reduce((sum, value) => sum + value, 0);
-      createChart('storeChart', { type:'doughnut', data:{ labels:storeLabels, datasets:[{label:'Ventas por local',data:storeTotals,backgroundColor:getDynamicColors(storeLabels.length, STORE_COLORS),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:8}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total ventas',value:money(storeTotal),trend:buildGrowthLabel(storeTotal, previousTotal),trendColor:'#16A36A'}}}});
+      const storeGrowth = growthIndicator(storeTotal, previousTotal);
+      createChart('storeChart', { type:'doughnut', data:{ labels:storeLabels, datasets:[{label:'Ventas por local',data:storeTotals,backgroundColor:getDynamicColors(storeLabels.length, STORE_COLORS),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:8}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total ventas',value:money(storeTotal),trend:storeGrowth.label,trendColor:storeGrowth.color}}}});
       const storeLegend = document.getElementById('storeLegend');
       if (storeLegend) storeLegend.innerHTML = buildLegendRows(storeLabels.map((label, index) => ({ label, value: storeTotals[index] || 0, color: getDynamicColors(storeLabels.length, STORE_COLORS)[index] })));
       const storeSummaryValue = document.getElementById('storeSummaryValue');
       if (storeSummaryValue) storeSummaryValue.textContent = money(storeTotal);
       const storeSummaryGrowth = document.getElementById('storeSummaryGrowth');
-      if (storeSummaryGrowth) storeSummaryGrowth.textContent = buildGrowthLabel(storeTotal, previousTotal);
+      if (storeSummaryGrowth) {
+        storeSummaryGrowth.textContent = storeGrowth.label;
+        storeSummaryGrowth.style.color = storeGrowth.color;
+      }
       }
 
       if (target === 'all' || target === 'payment') {
@@ -443,26 +477,35 @@ function initCharts(data) {
       const paymentLabels = Object.keys(paymentTotals);
       const paymentValues = Object.values(paymentTotals);
       const paymentTotal = paymentValues.reduce((sum, value) => sum + value, 0);
-      createChart('creditsChart', { type:'doughnut', data:{labels:paymentLabels,datasets:[{data:paymentValues,backgroundColor:paymentLabels.map(getPaymentColor),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:7}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total pagos',value:money(paymentTotal),trend:buildGrowthLabel(paymentTotal,previousTotal),trendColor:'#16A36A'}}}});
+      const paymentGrowth = growthIndicator(paymentTotal, previousTotal);
+      createChart('creditsChart', { type:'doughnut', data:{labels:paymentLabels,datasets:[{data:paymentValues,backgroundColor:paymentLabels.map(getPaymentColor),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:7}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total ventas',value:money(paymentTotal),trend:paymentGrowth.label,trendColor:paymentGrowth.color}}}});
       const paymentLegend = document.getElementById('paymentLegend');
       if (paymentLegend) paymentLegend.innerHTML = buildLegendRows(paymentLabels.map((label, index) => ({ label, value: paymentValues[index] || 0, color: paymentLabels.map(getPaymentColor)[index] })));
       const paymentSummaryValue = document.getElementById('paymentSummaryValue');
       if (paymentSummaryValue) paymentSummaryValue.textContent = money(paymentTotal);
       const paymentSummaryGrowth = document.getElementById('paymentSummaryGrowth');
-      if (paymentSummaryGrowth) paymentSummaryGrowth.textContent = buildGrowthLabel(paymentTotal, previousTotal);
+      if (paymentSummaryGrowth) {
+        paymentSummaryGrowth.textContent = paymentGrowth.label;
+        paymentSummaryGrowth.style.color = paymentGrowth.color;
+      }
       }
 
       if (target === 'all' || target === 'seller') {
       const ranking = sellerRanking({ ...data, sales: filteredSales }, null);
       const topSellers = ranking.slice(0, 6);
       const sellerTotal = topSellers.reduce((sum, item) => sum + safeNumber(item.total), 0);
-      createChart('sellerChart', { type:'doughnut', data:{labels:topSellers.map(item => item.name),datasets:[{label:'Ventas por vendedor',data:topSellers.map(item => item.total),backgroundColor:getDynamicColors(topSellers.length),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:8}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total ventas',value:money(sellerTotal),trend:buildGrowthLabel(sellerTotal,previousTotal),trendColor:'#16A36A'}}},onClick:()=>window.dispatchEvent(new CustomEvent('open-seller-ranking'))});
+      const previousSellerTotal = sellerRanking({ ...data, sales: previousSales }, null).slice(0, 6).reduce((sum, item) => sum + safeNumber(item.total), 0);
+      const sellerGrowth = growthIndicator(sellerTotal, previousSellerTotal);
+      createChart('sellerChart', { type:'doughnut', data:{labels:topSellers.map(item => item.name),datasets:[{label:'Ventas por vendedor',data:topSellers.map(item => item.total),backgroundColor:getDynamicColors(topSellers.length),borderColor:'#FFFFFF',borderWidth:3,hoverOffset:8}]}, options:{...baseOptions,cutout:'68%',plugins:{...baseOptions.plugins,legend:{display:false},centerText:{title:'Total ventas',value:money(sellerTotal),trend:sellerGrowth.label,trendColor:sellerGrowth.color}}},onClick:()=>window.dispatchEvent(new CustomEvent('open-seller-ranking'))});
       const sellerLegend = document.getElementById('sellerLegend');
       if (sellerLegend) sellerLegend.innerHTML = buildLegendRows(topSellers.map((item, index) => ({label:item.name,value:item.total,color:getDynamicColors(topSellers.length)[index]})));
       const sellerSummaryValue = document.getElementById('sellerSummaryValue');
       if (sellerSummaryValue) sellerSummaryValue.textContent = money(sellerTotal);
       const sellerSummaryGrowth = document.getElementById('sellerSummaryGrowth');
-      if (sellerSummaryGrowth) sellerSummaryGrowth.textContent = buildGrowthLabel(sellerTotal, previousTotal);
+      if (sellerSummaryGrowth) {
+        sellerSummaryGrowth.textContent = sellerGrowth.label;
+        sellerSummaryGrowth.style.color = sellerGrowth.color;
+      }
       }
       if (target === 'all' || target === 'ranking') renderRanking(period);
     };
@@ -477,7 +520,7 @@ function initCharts(data) {
 }
 
 export function renderDashboard(data) {
-  const sales = normalizeSales(data.sales || data.ventas || []);
+  const sales = dashboardSales(data.sales || data.ventas || []);
   const today = calendarDate();
   const todaySales = sales.filter(sale => calendarDate(saleDate(sale)) === today);
   const monthSales = sales.filter(sale => {
@@ -500,7 +543,7 @@ export function renderDashboard(data) {
   const inventory = data.inventoryByStore || [];
   const chartsHtml = generateCharts({ ...data, sales });
   initCharts({...data, sales});
-  return page('RESUMEN GENERAL','Dashboard','<button class="primary" data-action="new-sale">＋ Nueva venta</button>',`<p class="date-line">${formatDate()} · Resumen operativo de FAMIMUEBLES</p>
+  return page('RESUMEN GENERAL','Dashboard','<button class="primary" data-action="new-sale">＋ Nueva venta</button>',`<p class="date-line">${formatDate()} · Resumen consolidado de todos los locales</p>
     <div class="metric-grid dashboard-metrics">
       <div class="metric metric-sales"><span class="metric-icon metric-icon-sales">${icons.sales}</span><span>Ventas de hoy</span><strong>${money(todayTotal)}</strong><em>${todaySales.length} ventas registradas</em></div>
       <div class="metric"><span class="metric-icon metric-icon-success">${icons.sales}</span><span>Ventas del mes</span><strong>${money(salesTotal)}</strong><em>${monthSales.length} transacciones</em></div>

@@ -12,7 +12,7 @@ import { navItems, navGroups } from './components/sidebar.js?v=27';
 import { showToast } from './components/toast.js';
 import { table } from './components/tables.js?v=2';
 import { renderNotifications } from './components/notifications.js';
-import { renderDashboard } from './modules/dashboard-v3.js?v=20261022-sistecredito-refresh-v1';
+import { renderDashboard } from './modules/dashboard-v3.js?v=20261219-dashboard-corrections-v1';
 import { canonicalSellerName, renderVentas, salesTable, salesSummary, normalizeSales, salesWithAnnulledTalonarios, salesMonthKey, saleTimestamp, filterSales, salesSellers, findMatchingSaleCustomer, upsertSaleRecord } from './modules/ventas.js?v=20261104-sale-submit-recovery-v1';
 import { renderFacturacion, cartTotal, productResults, customerResults } from './modules/facturacion.js?v=20261126-critical-round-1';
 import { renderProductos, productTable, productMatches } from './modules/productos.js?v=20261126-critical-round-1';
@@ -33,7 +33,7 @@ import { renderGasolina } from './modules/gasolina.js?v=20261011-fuel-user-delet
 import { mergeUserSources, renderUsuarios } from './modules/usuarios.js?v=24';
 import { renderDescansos } from './modules/descansos.js?v=20261201-store-singleton-v1';
 import { renderAuditoria, resetAuditFilters, setAuditFilters } from './modules/auditoria.js?v=28';
-import { renderTalonarios, talonarioModal, setTalonarioFilters, currentTalonarioNumber, normalizeActiveTalonarios, availableCentralTalonarios, nextAvailableCentralTalonario, configuredTalonarioOwnerLabel, configuredTalonarioOwnerMatches, talonarioSalesDocuments, justifiedTalonarioDocumentsForLocal } from './modules/talonarios.js?v=30';
+import { renderTalonarios, talonarioModal, setTalonarioFilters, currentTalonarioNumber, normalizeActiveTalonarios, availableCentralTalonarios, nextAvailableCentralTalonario, configuredTalonarioOwnerLabel, configuredTalonarioOwnerMatches, talonarioSalesDocuments, justifiedTalonarioDocumentsForLocal } from './modules/talonarios.js?v=35';
 import { historicalTalonarios, historicalRecibos, storedTalonarios } from './modules/talonarios-historial.js?v=1';
 import { renderApartados } from './modules/apartados.js?v=20261015-finance-identifiers-v1';
 import { createApartado, decreaseSaleInventory, runTransaction, addMovement } from './modules/finanzas.js?v=18';
@@ -119,7 +119,9 @@ const actionPermissionMap = {
 	'view-supplier':['Proveedores','view'],'edit-supplier':['Proveedores','edit'],'delete-supplier':['Proveedores','delete'],'new-supplier':['Proveedores','create'],
 	'view-credit':['Creditos','view'],'edit-credit':['Creditos','edit'],'delete-credit':['Creditos','delete'],'credit-payment':['Creditos','edit'],'new-credit':['Creditos','create'],
 	'view-apartado':['Apartados','view'],'edit-apartado':['Apartados','edit'],'delete-apartado':['Apartados','delete'],
-	'justify-talonario-number':['Talonarios','edit'],
+	'new-talonario':['Talonarios','edit'],'send-talonario':['Talonarios','edit'],
+	'justify-talonario-number':['Talonarios','create'],'view-talonario-justifications':['Talonarios','view'],
+	'convert-talonario-justification':['Ventas','create'],
 	'view-expense':['Gastos','view'],'edit-expense':['Gastos','edit'],'delete-expense':['Gastos','delete'],'new-expense':['Gastos','create'],
 	'adjust-inventory':['Inventario','edit'],'delete-inventory':['Inventario','delete'],'report':['Reportes','view'],
 	'parity-count':['Inventario','edit'],'parity-sistecredito':['Creditos','create'],
@@ -256,10 +258,11 @@ async function persistTalonarioNormalizationChanges(previous, items){
 		const before=previous.get(String(item.id));
 		return before&&(before.status!==item.status||before.currentNumber!==item.currentNumber);
 	});
-	const results=await Promise.allSettled(changed.map(item=>persistDomainRecord('talonarios',item)));
-	results.forEach(result=>{
-		if(result.status==='rejected')console.warn('No se pudo guardar el estado actualizado de un talonario:',result.reason?.message||result.reason);
-	});
+	const retired=changed.filter(item=>String(item.status||'').toUpperCase()==='TERMINADO');
+	const retireResults=await Promise.allSettled(retired.map(item=>persistDomainRecord('talonarios',item)));
+	const retireFailure=retireResults.find(result=>result.status==='rejected');
+	if(retireFailure)throw retireFailure.reason;
+	await Promise.all(changed.filter(item=>String(item.status||'').toUpperCase()!=='TERMINADO').map(item=>persistDomainRecord('talonarios',item)));
 }
 async function seedHistoricalTalonarios(state){
 	if(!Array.isArray(state.talonarios))state.talonarios=[];
@@ -393,7 +396,8 @@ async function refreshTalonarioSalesAlerts(){
 	await store.save({notify:false});
 }
 const criticalDomainCollections = new Set(['customers','suppliers','purchases','accountsPayable','supplierPayments','talonarios','talonarioJustifications','credits','expenses','transfers','sistecreditoAdjustments','sistecreditoSaleAmounts']);
-async function loadDomainCollection(state, collection, timeout=5000, retries=0, refreshExisting=false){
+const DOMAIN_COLLECTION_TIMEOUT_MS=30000;
+async function loadDomainCollection(state, collection, timeout=DOMAIN_COLLECTION_TIMEOUT_MS, retries=0, refreshExisting=false){
 	if(['sistecreditoAdjustments','sistecreditoSaleAmounts'].includes(collection)&&!sistecreditoLedgerEnabled)return true;
 	if(!refreshExisting&&collection!=='transfers'&&Array.isArray(state[collection])&&state[collection].length)return true;
 	for(let attempt=0;attempt<=retries;attempt++){
@@ -414,7 +418,7 @@ async function loadDomainCollection(state, collection, timeout=5000, retries=0, 
 	}
 	return false;
 }
-async function loadDomainCollections(state,collections,timeout=5000,concurrency=3,retries=0,refreshExisting=false){
+async function loadDomainCollections(state,collections,timeout=DOMAIN_COLLECTION_TIMEOUT_MS,concurrency=3,retries=0,refreshExisting=false){
 	const results=[];
 	for(let index=0;index<collections.length;index+=concurrency){
 		const batch=collections.slice(index,index+concurrency);
@@ -426,7 +430,7 @@ function hydrateSecondaryDomainCollections(state, renderWhenLoaded=true, require
 	const deferredTalonarios=['talonarios','talonarioJustifications'];
 	const deferredAttendance=['workSchedules','staffAbsences'];
 	const secondary=remoteDomainCollections.filter(collection=>!criticalDomainCollections.has(collection)&&!deferredTalonarios.includes(collection)&&!deferredAttendance.includes(collection));
-	return loadDomainCollections(state,secondary,30000,3,0,refreshExisting).then(results=>{
+	return loadDomainCollections(state,secondary,DOMAIN_COLLECTION_TIMEOUT_MS,3,0,refreshExisting).then(results=>{
 		if(requireComplete&&results.some(result=>!result))throw new Error('No se pudieron cargar todas las colecciones compartidas.');
 		if(renderWhenLoaded&&!['dashboard','gasolina'].includes(currentRoute()))render();
 		return results;
@@ -438,10 +442,10 @@ async function hydrateDomainCollections(state, loadSecondary=true, allowSideEffe
  const critical=remoteDomainCollections.filter(collection=>criticalDomainCollections.has(collection)&&!deferredTalonarios.includes(collection));
  const payableCollections=['suppliers','accountsPayable'].filter(collection=>critical.includes(collection));
  const remainingCritical=critical.filter(collection=>!payableCollections.includes(collection));
- const talonarioResults=await loadDomainCollections(state,deferredTalonarios,15000,2,1,refreshExisting);
+ const talonarioResults=await loadDomainCollections(state,deferredTalonarios,DOMAIN_COLLECTION_TIMEOUT_MS,2,1,refreshExisting);
  const [payableResults,remainingResults]=await Promise.all([
-  loadDomainCollections(state,payableCollections,10000,2,1,refreshExisting),
-  loadDomainCollections(state,[...remainingCritical,...deferredAttendance],5000,3,0,refreshExisting)
+  loadDomainCollections(state,payableCollections,DOMAIN_COLLECTION_TIMEOUT_MS,2,1,refreshExisting),
+  loadDomainCollections(state,[...remainingCritical,...deferredAttendance],DOMAIN_COLLECTION_TIMEOUT_MS,3,0,refreshExisting)
  ]);
  const loadResults=[remainingResults,talonarioResults];
 	const talonariosBeforeNormalization=new Map((state.talonarios||[]).map(item=>[String(item.id),{status:item.status,currentNumber:item.currentNumber}]));
@@ -466,11 +470,13 @@ async function hydrateDomainCollections(state, loadSecondary=true, allowSideEffe
 			await seedHistoricalTalonarios(state);
 			await seedConfiguredTalonariosActivos();
 			store.collection.talonarios=normalizeActiveTalonarios(store.collection.talonarios||[],store.collection.sales||[]);
-			await store.save({notify:false});
 			await persistTalonarioNormalizationChanges(talonariosBeforeNormalization,store.collection.talonarios);
 			await refreshTalonarioSalesAlerts();
 			if(currentRoute()==='talonarios')render();
-		}).catch(error=>console.warn('No se pudieron preparar los talonarios:',error.message));
+		}).catch(error=>{
+			console.warn('No se pudieron preparar los talonarios:',error.message);
+			if(currentRoute()==='talonarios')showToast(`No se pudieron guardar los cambios de talonarios: ${error.message}`,'error');
+		});
 	}
 	if(loadSecondary&&['dashboard','cuentas-por-pagar'].includes(currentRoute()))render();
 	if(loadSecondary)hydrateSecondaryDomainCollections(state);
@@ -2888,7 +2894,7 @@ async function boot() {
 		const hydratedState=structuredClone(normalized);
 		await hydrateCatalog(hydratedState,bootstrap,true);
 		const criticalCollections=['suppliers','purchases','accountsPayable'];
-		const criticalResults=await loadDomainCollections(hydratedState,criticalCollections,10000,3,1,true);
+		const criticalResults=await loadDomainCollections(hydratedState,criticalCollections,DOMAIN_COLLECTION_TIMEOUT_MS,3,1,true);
 		const failedCriticalCollections=criticalCollections.filter((_collection,index)=>!criticalResults[index]);
 		if(failedCriticalCollections.length){
 			const error=new Error(`No se pudieron actualizar los modulos: ${failedCriticalCollections.join(', ')}.`);
@@ -2897,7 +2903,7 @@ async function boot() {
 		}
 		if(sistecreditoLedgerEnabled&&['dashboard','paridad'].includes(currentRoute())){
 			const financeCollections=['sistecreditoAdjustments','sistecreditoSaleAmounts'];
-			const financeResults=await loadDomainCollections(hydratedState,financeCollections,5000,2,1,true);
+			const financeResults=await loadDomainCollections(hydratedState,financeCollections,DOMAIN_COLLECTION_TIMEOUT_MS,2,1,true);
 			const failedFinanceCollections=financeCollections.filter((_collection,index)=>!financeResults[index]);
 			if(failedFinanceCollections.length){
 				const error=new Error(`No se pudieron actualizar los modulos: ${failedFinanceCollections.join(', ')}.`);
@@ -3472,7 +3478,7 @@ async function saveTalonarioJustification(form){
 		return;
 	}
 	if(existing)throw new Error('Este consecutivo ya tiene una justificacion.');
-	const justification={id:generateId('TJU',store.collection.talonarioJustifications),talonarioId:String(values.talonarioId),number,reason:String(values.reason),notes:String(values.notes).trim(),status:'JUSTIFICADA',createdAt:new Date().toISOString(),createdBy:'USR-00001'};
+	const justification={id:generateId('TJU',store.collection.talonarioJustifications),talonarioId:String(values.talonarioId),number,reason:String(values.reason),notes:String(values.notes).trim(),status:'JUSTIFICADA',createdAt:new Date().toISOString(),createdBy:JSON.parse(localStorage.getItem('famimuebles-user')||'{}').username||'usuario'};
 	await persistDomainRecord('talonarioJustifications',justification);
 	store.collection.talonarioJustifications.push(justification);if(isStaticDeployment())await store.save({notify:false});$('#modal-root').innerHTML='';render();showToast('Consecutivo justificado correctamente.');
 }

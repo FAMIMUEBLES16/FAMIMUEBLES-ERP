@@ -1,6 +1,6 @@
 import { formatCurrency } from '../utils/currency.js';
 import { page, table } from '../components/tables.js';
-import { justifiedTalonarioDocuments } from './talonarios.js?v=25';
+import { justifiedTalonarioDocuments } from './talonarios.js?v=32';
 
 const filterDefaults = {
 	movements: { query: '', type: '', store: '', from: '', to: '' },

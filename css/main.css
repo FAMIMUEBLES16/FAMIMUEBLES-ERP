@@ -559,6 +559,8 @@ html, body { background: var(--fm-background); color: var(--fm-text); }
 .dashboard-charts { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items:stretch; }
 .dashboard-charts .chart-card-main { grid-column: 1 / -1; min-height: 360px; }
 .dashboard-charts .chart-card-main canvas { height: 285px !important; }
+.dashboard-charts .chart-unavailable { display:flex; align-items:center; justify-content:center; min-height:220px; padding:16px; color:var(--fm-text-muted); text-align:center; }
+.dashboard-charts .chart-card-main .chart-unavailable { min-height:285px; }
 .dashboard-charts .chart-card-small {
   min-height: 430px;
   display:flex;

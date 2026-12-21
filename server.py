@@ -1079,6 +1079,22 @@ def validate_talonario_assignment(database, tenant: str, identifier: str, item: 
         "SELECT id, data_json FROM domain_records WHERE tenant_id = ? AND collection = 'talonarios'",
         (tenant,),
     ).fetchall()
+    existing_item = next(
+        (json.loads(row[1]) for row in rows if str(row[0]) == str(identifier)),
+        None,
+    )
+    existing_assignment_unchanged = False
+    if existing_item:
+        try:
+            existing_assignment_unchanged = (
+                str(existing_item.get("status") or "").upper() == status
+                and str(existing_item.get("type") or "REMISION").upper() == talonario_type
+                and int(str(existing_item.get("startNumber") or "")) == start_number
+                and int(str(existing_item.get("endNumber") or "")) == end_number
+                and talonario_assignment_local_key(existing_item) == local_key
+            )
+        except (TypeError, ValueError):
+            existing_assignment_unchanged = False
     for row in rows:
         if str(row[0]) == str(identifier):
             continue
@@ -1098,6 +1114,8 @@ def validate_talonario_assignment(database, tenant: str, identifier: str, item: 
         if previous_local_key != local_key:
             raise ValueError(f"El rango {start_number}-{end_number} ya esta asignado a {previous.get('destinationName') or previous.get('destinationStoreId') or previous.get('storeId') or 'otro local'}")
         if previous_status == "ENVIADO":
+            continue
+        if existing_assignment_unchanged:
             continue
         raise ValueError(f"El rango {start_number}-{end_number} ya esta asignado a {previous.get('destinationName') or previous.get('destinationStoreId') or previous.get('storeId') or 'ese local'}")
 
@@ -1383,10 +1401,17 @@ def requested_tenant_allowed(handler: "AppHandler", payload: dict | None = None)
 
 def authenticated_user(handler: "AppHandler") -> sqlite3.Row | None:
     token = handler.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    cached = getattr(handler, "_authenticated_user_cache", None)
+    if cached is not None and cached[0] is handler.headers and cached[1] == token:
+        return cached[2]
     if not token:
+        setattr(handler, "_authenticated_user_cache", (handler.headers, token, None))
         return None
     with connection() as database:
-        return database.execute("SELECT auth_users.* FROM auth_tokens JOIN auth_users ON auth_users.id = auth_tokens.user_id WHERE auth_tokens.token = ? AND auth_users.active = 1 AND datetime(auth_tokens.expires_at) > datetime('now')", (token,)).fetchone()
+        user = database.execute("SELECT auth_users.* FROM auth_tokens JOIN auth_users ON auth_users.id = auth_tokens.user_id WHERE auth_tokens.token = ? AND auth_users.active = 1 AND datetime(auth_tokens.expires_at) > datetime('now')", (token,)).fetchone()
+    # Headers are replaced for each keep-alive request, so this cache is request-scoped.
+    setattr(handler, "_authenticated_user_cache", (handler.headers, token, user))
+    return user
 
 
 def has_user_permission(handler: "AppHandler", resource: str, action: str = "view") -> bool:
@@ -1427,6 +1452,8 @@ def permission_target(path: str, method: str) -> tuple[str, str] | None:
         return "Inventario", action
     if "/report" in path:
         return "Reportes", "view"
+    if path == "/api/domain/talonarios/send":
+        return "Talonarios", "edit"
     if "/domain/" in path:
         collection = normalize_collection_alias(path.split("/domain/", 1)[1].split("/", 1)[0])
         resources = {
@@ -1459,6 +1486,8 @@ def permission_target(path: str, method: str) -> tuple[str, str] | None:
             "bankaccounts": "Bancos",
             "workschedules": "Descansos",
             "staffabsences": "Descansos",
+            "talonarios": "Talonarios",
+            "talonariojustifications": "Talonarios",
         }
         resource = resources.get(collection)
         return (resource, action) if resource else None

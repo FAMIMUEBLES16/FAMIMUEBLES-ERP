@@ -1,5 +1,5 @@
 import { money, page, table, badge, recordSummary } from '../components/tables.js?v=20261010-record-summary-v1';
-import { justifiedTalonarioDocuments } from './talonarios.js?v=25';
+import { justifiedTalonarioDocuments } from './talonarios.js?v=32';
 
 function parseRemoteRow(item = {}) {
   const raw = item?.data_json;

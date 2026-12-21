@@ -1,4 +1,5 @@
 import { page, table, badge } from '../components/tables.js';
+import { escapeHtml } from '../utils/html.js';
 
 const CENTRAL = 'INV CRR 5 3 26';
 const CONFIGURED_RANGES = [
@@ -26,7 +27,7 @@ const CONFIGURED_LOCAL_LABELS = {
   INVMANABLANCA: 'INV MANABLANCA'
 };
 const labelType = value => String(value).toUpperCase() === 'RECIBO' ? 'Recibos' : 'Remisiones';
-const range = item => `${item.startNumber} - ${item.endNumber}`;
+const range = item => `${escapeHtml(item.startNumber)} - ${escapeHtml(item.endNumber)}`;
 const dateLabel = item => item.historicalDate || String(item.sentAt || '').slice(0, 10) || '-';
 const localKey = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const localLabel = item => item.destinationName || item.storeId || 'Sin local';
@@ -62,6 +63,17 @@ const isConfiguredCurrent = item => {
   const config = configuredRangeFor(item);
   return Boolean(config && !isCentralStore(item) && isConfiguredLocal(item, config) && Number(item.startNumber) === config.start && Number(item.endNumber) === config.end);
 };
+const normalizeConfiguredDisplayItems = (items = [], sales = []) => (Array.isArray(items) ? items : []).map(item => {
+  const copy = { ...item };
+  if (!isConfiguredCurrent(copy)) return copy;
+  const config = configuredRangeFor(copy);
+  const documents = talonarioSalesDocuments(copy, sales);
+  const start = Number(copy.startNumber);
+  const end = Number(copy.endNumber);
+  const savedCurrent = Number(copy.currentNumber ?? start - 1);
+  copy.currentNumber = Math.max(savedCurrent, ...documents, config?.current !== undefined ? Number(config.current) : start - 1);
+  return copy;
+});
 const isConfiguredCurrentCentral = item => isCentralStore(item) && isConfiguredCurrent(item);
 const isExactCurrent = item => isConfiguredCurrent(item);
 const hasActualSendEvidence = item => {
@@ -69,6 +81,8 @@ const hasActualSendEvidence = item => {
   const sentAt = String(item.sentAt || '').trim();
   return Boolean(sentAt && (item.destinationStoreId || destination && destination !== CENTRAL));
 };
+const isCentralSendSource = item => localKey(item?.storeId) === localKey(CENTRAL)
+  && Boolean(item?.destinationStoreId && localKey(item.destinationStoreId) !== localKey(CENTRAL) && item?.sentAt);
 function activeRangeWinner(items = []) {
   const candidates = (items || []).filter(item => {
     const status = String(item.status || '').toUpperCase();
@@ -82,7 +96,23 @@ function isCurrentActiveRange(item, items = []) {
   const sameGroup = items.filter(candidate => localGroupKey(candidate) === localGroupKey(item));
   const current = activeRangeWinner(sameGroup);
   if (!current) return isConfiguredCurrent(item) && String(item.status || '').toUpperCase() === 'EN_USO';
-  return Number(item.startNumber) === Number(current.startNumber) && Number(item.endNumber) === Number(current.endNumber);
+  return String(item.id) === String(current.id);
+}
+function currentAssignedRange(item, items = []) {
+  const candidates = items.filter(candidate =>
+    !isCentralSendSource(candidate)
+    && !candidate.historical
+    && !candidate.historicalDate
+    && localGroupKey(candidate) === localGroupKey(item)
+    && ['EN_USO', 'ENVIADO'].includes(String(candidate.status || '').toUpperCase())
+  );
+  return [...candidates].sort((left, right) =>
+    Number(right.startNumber) - Number(left.startNumber)
+    || Number(String(right.status || '').toUpperCase() === 'EN_USO') - Number(String(left.status || '').toUpperCase() === 'EN_USO')
+    || Number(right.currentNumber || 0) - Number(left.currentNumber || 0)
+    || dateLabel(right).localeCompare(dateLabel(left))
+    || String(left.id || '').localeCompare(String(right.id || ''))
+  )[0] || null;
 }
 export function normalizeActiveTalonarios(items = [], sales = []) {
   if (!Array.isArray(items)) return [];
@@ -95,6 +125,10 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
   }
   for (const item of items) {
     const status = String(item.status || '').toUpperCase();
+    if ((item.historical || item.historicalDate) && status === 'EN_USO') {
+      item.status = 'TERMINADO';
+      continue;
+    }
     const current = Number(item.currentNumber ?? item.startNumber ?? 0);
     const start = Number(item.startNumber || 0);
     const end = Number(item.endNumber || start);
@@ -104,12 +138,13 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
       item.storeId = CONFIGURED_LOCAL_LABELS[configured.local] || configured.local;
       item.destinationName = CONFIGURED_LOCAL_LABELS[configured.local] || configured.local;
     }
+    const wasTerminated = status === 'TERMINADO';
     const documents = !isCentral && !item.historical && !item.historicalDate
       ? talonarioSalesDocuments(item, sales)
       : [];
     if (documents.length) {
       item.currentNumber = Math.max(current, ...documents);
-      if (item.currentNumber >= end) item.status = 'TERMINADO';
+      if (item.currentNumber >= end || wasTerminated) item.status = 'TERMINADO';
       else item.status = 'EN_USO';
     }
     if (configured && isConfiguredCurrent(item)) {
@@ -125,6 +160,7 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
         && talonarioSalesDocuments(candidate, sales).length > 0
       );
       item.status = configured.active === false
+        || wasTerminated
         || Number(item.currentNumber ?? start - 1) >= end
         || newerRangeInUse
         ? 'TERMINADO'
@@ -162,6 +198,8 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
       }
     } else if (status === 'ENVIADO' && hasActualSendEvidence(item)) {
       continue;
+    } else if (!isCentral && ['EN_USO', 'ENVIADO'].includes(status)) {
+      continue;
     } else if (status === 'TERMINADO') {
       continue;
     } else if (status !== 'ALMACENADO' || !isCentral) {
@@ -195,7 +233,7 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
       const status = String(item.status || '').toUpperCase();
       const current = Number(item.currentNumber ?? item.startNumber ?? 0);
       const start = Number(item.startNumber || 0);
-      return status !== 'ALMACENADO' && current >= start && !(isCentralStore(item) && hasActualSendEvidence(item));
+      return status !== 'ALMACENADO' && status !== 'TERMINADO' && current >= start && !(isCentralStore(item) && hasActualSendEvidence(item));
     });
     const active = [...started]
       .filter(item => Number(item.currentNumber ?? item.startNumber ?? 0) < Number(item.endNumber || item.startNumber || 0))
@@ -253,13 +291,32 @@ export function normalizeActiveTalonarios(items = [], sales = []) {
         item.status = 'ENVIADO';
         continue;
       }
-      if (startedInRange && current < end) {
+      if (status !== 'TERMINADO' && startedInRange && current < end) {
         item.status = 'EN_USO';
         continue;
       }
       if (status === 'TERMINADO' || (!isCentral && status !== 'ALMACENADO')) {
         item.status = 'TERMINADO';
       }
+    }
+  }
+  const activeAssignments = new Map();
+  for (const item of items) {
+    if (isCentralSendSource(item) || item.historical || item.historicalDate || String(item.status || '').toUpperCase() !== 'EN_USO') continue;
+    const key = `${localGroupKey(item)}:${String(item.type || 'REMISION').toUpperCase()}:${Number(item.startNumber)}:${Number(item.endNumber)}`;
+    if (!activeAssignments.has(key)) activeAssignments.set(key, []);
+    activeAssignments.get(key).push(item);
+  }
+  for (const duplicates of activeAssignments.values()) {
+    if (duplicates.length < 2) continue;
+    const winner = [...duplicates].sort((left, right) =>
+      talonarioSalesDocuments(right, sales).length - talonarioSalesDocuments(left, sales).length
+      || Number(right.currentNumber || 0) - Number(left.currentNumber || 0)
+      || dateLabel(right).localeCompare(dateLabel(left))
+      || String(left.id || '').localeCompare(String(right.id || ''))
+    )[0];
+    for (const duplicate of duplicates) {
+      if (duplicate !== winner) duplicate.status = 'TERMINADO';
     }
   }
   return items;
@@ -287,7 +344,7 @@ const saleNumber = (sale, talonario = null) => {
   const shifted = raw + 10000;
   return shifted >= Number(talonario.startNumber) && shifted <= Number(talonario.endNumber) ? shifted : raw;
 };
-const saleType = sale => String(sale.documentType || sale.document_type || sale.tipoDocumento || sale.tipo_documento || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+const saleType = sale => String(sale.documentType || sale.document_type || sale.tipoDocumento || sale.tipo_documento || '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
 export function talonarioSalesDocuments(talonario, sales = [], options = {}) {
   const start = Number(talonario.startNumber);
   const end = Number(talonario.endNumber);
@@ -335,7 +392,8 @@ export function deduplicateTalonarioHistory(items = []) {
   const statusPriority = { EN_USO: 3, ENVIADO: 2, TERMINADO: 1 };
   const unique = new Map();
   for (const item of items) {
-    const key = `${String(item.type || 'REMISION').toUpperCase()}:${Number(item.startNumber)}:${Number(item.endNumber)}`;
+    const type = String(item.type || 'REMISION').toUpperCase();
+    const key = `${localIdentity(localLabel(item), type)}:${type}:${Number(item.startNumber)}:${Number(item.endNumber)}`;
     const existing = unique.get(key);
     const priority = statusPriority[String(item.status || '').toUpperCase()] || 0;
     const existingPriority = statusPriority[String(existing?.status || '').toUpperCase()] || 0;
@@ -352,13 +410,8 @@ export function currentTalonarioNumber(talonario, sales = []) {
   return Math.max(savedCurrent, ...documents, start - 1);
 }
 export const activeTalonariosFor = (talonario, items) => {
-  const matches = items.filter(item => ['EN_USO', 'ENVIADO'].includes(String(item.status || '').toUpperCase()) && localGroupKey(item) === localGroupKey(talonario)).sort((left, right) => Number(left.startNumber) - Number(right.startNumber));
-  if (!matches.length) return [];
-  const configuredCurrent = matches.find(item => isConfiguredCurrent(item));
-  if (configuredCurrent) return [configuredCurrent];
-  const activeOnly = matches.filter(item => String(item.status || '').toUpperCase() === 'EN_USO');
-  if (activeOnly.length) return [activeOnly[activeOnly.length - 1]];
-  return [matches[matches.length - 1]];
+  const current = currentAssignedRange(talonario, items);
+  return current ? [current] : [];
 };
 const talonarioRemaining = (talonario, sales) => {
   const current = currentTalonarioNumber(talonario, sales);
@@ -421,18 +474,25 @@ let talonarioFilters = { query:'', type:'all', status:'all', store:'all' };
 export function setTalonarioFilters(filters) { talonarioFilters = { ...talonarioFilters, ...filters }; }
 
 export function renderTalonariosSummary(state) {
-  const talonarios = state?.talonarios || [];
+  const talonarios = normalizeConfiguredDisplayItems(
+    (Array.isArray(state?.talonarios) ? state.talonarios : []).map(item => ({ ...item })),
+    state?.sales || state?.ventas || []
+  );
   const active = deduplicateTalonarioHistory(talonarios.filter(item => String(item.type || '').toUpperCase() === 'REMISION' && String(item.status || '').toUpperCase() === 'EN_USO' && isCurrentActiveRange(item, talonarios)));
   const sales = state?.sales || state?.ventas || [];
   const rows = active
     .sort((left, right) => localLabel(left).localeCompare(localLabel(right), 'es'))
-    .map(item => `<div class="dashboard-list-row talonario-summary-row"><span class="talonario-summary-local">${localLabel(item)}</span><span class="talonario-summary-type">${labelType(item.type)}</span><strong>${numberLabel(currentTalonarioNumber(item, sales))} / ${numberLabel(item.endNumber)}</strong></div>`)
+    .map(item => `<div class="dashboard-list-row talonario-summary-row"><span class="talonario-summary-local">${escapeHtml(localLabel(item))}</span><span class="talonario-summary-type">${labelType(item.type)}</span><strong>${numberLabel(currentTalonarioNumber(item, sales))} / ${numberLabel(item.endNumber)}</strong></div>`)
     .join('');
   return `<section class="panel dashboard-panel"><div class="panel-head"><div><h3>Talonarios en uso</h3><p class="muted">Consecutivos actuales por local</p></div><a href="#talonarios">Ver talonarios →</a></div><div class="dashboard-list">${rows || '<p class="muted">No hay talonarios en uso.</p>'}</div></section>`;
 }
 
 export function renderTalonarios(state) {
-  const items = Array.isArray(state?.talonarios) ? state.talonarios : [];
+  const sales = state?.sales || state?.ventas || [];
+  const items = normalizeConfiguredDisplayItems(
+    (Array.isArray(state?.talonarios) ? state.talonarios : []).map(item => ({ ...item })),
+    sales
+  );
   const stores = state?.stores || [];
   const storeNames = new Map(stores.map(store => [String(store.id), store.name || store.id]));
   const filteredItems = items.filter(item => {
@@ -443,8 +503,9 @@ export function renderTalonarios(state) {
     return (!talonarioFilters.query || haystack.includes(talonarioFilters.query.toLowerCase())) && (talonarioFilters.type === 'all' || type === talonarioFilters.type) && (talonarioFilters.status === 'all' || status === talonarioFilters.status) && (talonarioFilters.store === 'all' || store === talonarioFilters.store);
   });
   const central = filteredItems.filter(item => isCentralStore(item) && String(item.status || 'ALMACENADO') === 'ALMACENADO');
-  const activeItems = items.filter(item => String(item.type || '').toUpperCase() === 'REMISION' && String(item.status || '').toUpperCase() === 'EN_USO' && isCurrentActiveRange(item, items));
-  const sales = state?.sales || state?.ventas || [];
+  const activeItems = items.filter(item => String(item.type || '').toUpperCase() === 'REMISION'
+    && ['EN_USO', 'ENVIADO'].includes(String(item.status || '').toUpperCase())
+    && currentAssignedRange(item, items)?.id === item.id);
   const justifications = state?.talonarioJustifications || [];
   const missingByLocal = new Map();
   const missingForLocal = talonario => {
@@ -464,30 +525,33 @@ export function renderTalonarios(state) {
     const activeRanges = activeTalonariosFor(item, items);
     const activeRange = activeRanges[0] || item;
     const current = currentTalonarioNumber(activeRange, sales);
-    const remaining = Math.max(0, Number(activeRange.endNumber) - current);
-    const missing = missingForLocal(activeRange);
-    const missingHtml = missing.length ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${talonarioId}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>` : '<span class="muted">Ninguna</span>';
-    const justificationsHtml = `<button type="button" class="table-action talonario-justifications-link" data-action="view-talonario-justifications" data-talonario-id="${activeRange.id}">Justificación</button>`;
-    return `<tr class="${missing.length ? 'talonario-row-missing' : ''}"><td><strong>${localLabel(item)}</strong></td><td>${labelType(item.type)}</td><td>${range(activeRange)}</td><td>${current}</td><td><strong>${remaining}</strong></td><td>${missingHtml}</td><td>${justificationsHtml}</td></tr>`;
+    const documents = talonarioSalesDocuments(activeRange, sales);
+    const status = String(activeRange.status || 'EN_USO').toUpperCase();
+    const notStarted = status === 'ENVIADO' && !documents.length && current <= Number(activeRange.startNumber);
+    const remaining = notStarted
+      ? Math.max(0, Number(activeRange.endNumber) - Number(activeRange.startNumber) + 1)
+      : Math.max(0, Number(activeRange.endNumber) - current);
+    const missing = missingForLocal(activeRange).filter(entry => entry.talonarioId === String(activeRange.id));
+    const missingHtml = missing.length ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${escapeHtml(talonarioId)}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>` : '<span class="muted">Ninguna</span>';
+    const justificationsHtml = `<button type="button" class="table-action talonario-justifications-link" data-action="view-talonario-justifications" data-talonario-id="${escapeHtml(activeRange.id)}">Justificación</button>`;
+    const lastInvoice = notStarted ? 'Sin iniciar' : current;
+    return `<tr class="${missing.length ? 'talonario-row-missing' : ''}"><td><strong>${escapeHtml(localLabel(item))}</strong></td><td>${labelType(item.type)}</td><td>${range(activeRange)}</td><td>${lastInvoice}</td><td><strong>${remaining}</strong></td><td>${badge(status)}</td><td>${missingHtml}</td><td>${justificationsHtml}</td></tr>`;
   });
-  const byStore = new Map();
-  filteredItems.filter(item => !isCentralStore(item)).forEach(item => {
-    const key = String(item.destinationName || item.storeId || 'Sin local');
-    if (!byStore.has(key)) byStore.set(key, []);
-    byStore.get(key).push(item);
-  });
-  const centralRows = central.map(item => `<tr><td>${labelType(item.type)}</td><td><strong>${range(item)}</strong></td><td>${item.supplierName || 'MISELANEA PAPELERIA'}</td><td>${badge(item.status || 'ALMACENADO')}</td><td><button class="table-action" data-action="send-talonario" data-talonario-id="${item.id}">Enviar</button></td></tr>`);
+  const centralRows = central.map(item => `<tr><td>${labelType(item.type)}</td><td><strong>${range(item)}</strong></td><td>${escapeHtml(item.supplierName || 'MISELANEA PAPELERIA')}</td><td>${badge(item.status || 'ALMACENADO')}</td><td><button class="table-action" data-action="send-talonario" data-talonario-id="${escapeHtml(item.id)}">Enviar</button></td></tr>`);
   const localRows = deduplicateTalonarioHistory(filteredItems.filter(item => !isCentralStore(item) && String(item.status || '').toUpperCase() !== 'ALMACENADO')).sort((left, right) => Number(right.startNumber || 0) - Number(left.startNumber || 0)).map(item => {
     const storeId = String(item.destinationName || item.storeId || 'Sin local');
-    const isActiveRange = String(item.status || '').toUpperCase() === 'EN_USO' && isCurrentActiveRange(item, items);
     const missing = missingForLocal(item).filter(entry => entry.talonarioId === String(item.id));
     const missingHtml = missing.length
-      ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${talonarioId}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>`
+      ? `<div class="talonario-missing-list">${missing.map(({ talonarioId, number }) => `<button type="button" class="table-action danger-text" data-action="justify-talonario-number" data-talonario-id="${escapeHtml(talonarioId)}" data-talonario-number="${number}">${numberLabel(number)}</button>`).join(' ')}</div>`
       : '<span class="muted">Ninguna</span>';
-    return `<tr><td>${dateLabel(item)}</td><td>${storeNames.get(storeId) || storeId}</td><td>${labelType(item.type)}</td><td><strong>${range(item)}</strong></td><td>${currentTalonarioNumber(item, sales)}</td><td>${badge(item.status || 'EN_USO')}</td><td>${missingHtml}</td></tr>`;
+    return `<tr><td>${escapeHtml(dateLabel(item))}</td><td>${escapeHtml(storeNames.get(storeId) || storeId)}</td><td>${labelType(item.type)}</td><td><strong>${range(item)}</strong></td><td>${currentTalonarioNumber(item, sales)}</td><td>${badge(item.status || 'EN_USO')}</td><td>${missingHtml}</td></tr>`;
   });
-  const storeOptions = [...new Set([CENTRAL, ...items.filter(item => String(item.storeId || '') !== CENTRAL).map(item => String(item.destinationName || item.storeId || '')).filter(Boolean)])].sort((left, right) => left.localeCompare(right, 'es')).map(store => `<option value="${store}" ${talonarioFilters.store === store ? 'selected' : ''}>${store}</option>`).join('');
-  return page('ADMINISTRACION', 'Talonarios', '<button class="primary" data-action="new-talonario">＋ Registrar talonario</button>', `<section class="panel talonarios-summary"><h3>Facturas disponibles por local</h3><p class="muted">Resumen del talonario actualmente en uso.</p>${table(['Local','Tipo','Talonario','Ultima factura','Le quedan','No registradas','Justificación'], summaryRows.length ? summaryRows : '<tr><td colspan="7" class="muted">No hay talonarios en uso registrados.</td></tr>')}</section><div class="talonarios-filters"><input class="field" data-talonario-filter="query" value="${talonarioFilters.query}" placeholder="Buscar rango o local"><select class="field" data-talonario-filter="type"><option value="all">Todos los tipos</option><option value="REMISION" ${talonarioFilters.type === 'REMISION' ? 'selected' : ''}>Remisiones</option><option value="RECIBO" ${talonarioFilters.type === 'RECIBO' ? 'selected' : ''}>Recibos</option></select><select class="field" data-talonario-filter="store"><option value="all">Todos los locales</option>${storeOptions}</select><select class="field" data-talonario-filter="status"><option value="all">Todos los estados</option><option value="ALMACENADO" ${talonarioFilters.status === 'ALMACENADO' ? 'selected' : ''}>Almacenados</option><option value="EN_USO" ${talonarioFilters.status === 'EN_USO' ? 'selected' : ''}>En uso</option><option value="ENVIADO" ${talonarioFilters.status === 'ENVIADO' ? 'selected' : ''}>Enviados</option><option value="TERMINADO" ${talonarioFilters.status === 'TERMINADO' ? 'selected' : ''}>Terminados</option></select></div><div class="talonarios-layout">
+  const storeOptions = [...new Set([
+    CENTRAL,
+    ...Object.values(CONFIGURED_LOCAL_LABELS),
+    ...items.filter(item => String(item.storeId || '') !== CENTRAL).map(item => String(item.destinationName || item.storeId || '')).filter(Boolean),
+  ])].sort((left, right) => left.localeCompare(right, 'es')).map(store => `<option value="${escapeHtml(store)}" ${talonarioFilters.store === store ? 'selected' : ''}>${escapeHtml(store)}</option>`).join('');
+  return page('ADMINISTRACION', 'Talonarios', '<button class="primary" data-action="new-talonario">＋ Registrar talonario</button>', `<section class="panel talonarios-summary"><h3>Facturas disponibles por local</h3><p class="muted">Rango más reciente enviado o actualmente en uso.</p>${table(['Local','Tipo','Talonario','Ultima factura','Le quedan','Estado','No registradas','Justificación'], summaryRows.length ? summaryRows : '<tr><td colspan="8" class="muted">No hay talonarios enviados o en uso registrados.</td></tr>')}</section><div class="talonarios-filters"><input class="field" data-talonario-filter="query" value="${escapeHtml(talonarioFilters.query)}" placeholder="Buscar rango o local"><select class="field" data-talonario-filter="type"><option value="all">Todos los tipos</option><option value="REMISION" ${talonarioFilters.type === 'REMISION' ? 'selected' : ''}>Remisiones</option><option value="RECIBO" ${talonarioFilters.type === 'RECIBO' ? 'selected' : ''}>Recibos</option></select><select class="field" data-talonario-filter="store"><option value="all">Todos los locales</option>${storeOptions}</select><select class="field" data-talonario-filter="status"><option value="all">Todos los estados</option><option value="ALMACENADO" ${talonarioFilters.status === 'ALMACENADO' ? 'selected' : ''}>Almacenados</option><option value="EN_USO" ${talonarioFilters.status === 'EN_USO' ? 'selected' : ''}>En uso</option><option value="ENVIADO" ${talonarioFilters.status === 'ENVIADO' ? 'selected' : ''}>Enviados</option><option value="TERMINADO" ${talonarioFilters.status === 'TERMINADO' ? 'selected' : ''}>Terminados</option></select></div><div class="talonarios-layout">
     <section class="panel"><h3>Historial por local</h3><p class="muted">Los consecutivos mas recientes aparecen primero.</p><div class="talonarios-history-scroll">${table(['Fecha','Local','Tipo','Rango','Usando','Estado','Facturas faltantes'], localRows.length ? localRows : '<tr><td colspan="7" class="muted">Aun no hay envios registrados.</td></tr>')}</div></section>
     <section class="panel"><h3>Almacen central · ${CENTRAL}</h3><p class="muted">Talonarios disponibles para enviar a los locales.</p>${table(['Tipo','Consecutivo','Proveedor','Estado','Acciones'], centralRows.length ? centralRows : '<tr><td colspan="5" class="muted">No hay talonarios almacenados.</td></tr>')}</section>
   </div>`);
@@ -497,15 +561,16 @@ export function talonarioModal(state, item = null) {
   const catalogStores = state?.stores || [];
   const centralStore = catalogStores.find(store => String(store.id).trim() === CENTRAL) || { id: CENTRAL, name: CENTRAL };
   const destinationStores = [centralStore, ...catalogStores.filter(store => String(store.id).trim() !== CENTRAL)];
-  const stores = destinationStores.map(store => `<option value="${store.id}" ${String(item?.storeId || CENTRAL).trim() === String(store.id).trim() ? 'selected' : ''}>${store.name || store.id}</option>`).join('');
+  const stores = destinationStores.map(store => `<option value="${escapeHtml(store.id)}" ${String(item?.storeId || CENTRAL).trim() === String(store.id).trim() ? 'selected' : ''}>${escapeHtml(store.name || store.id)}</option>`).join('');
   const nextRemision = nextAvailableCentralTalonario(state?.talonarios || [], 'REMISION');
   const nextRecibo = nextAvailableCentralTalonario(state?.talonarios || [], 'RECIBO');
   const next = item || nextRemision || nextRecibo;
+  const selectedType = String(item?.type || next?.type || 'REMISION').toUpperCase();
   const nextRange = item ? range(item) : (next ? range(next) : 'Sin talonarios disponibles');
-  return `<div class="modal-backdrop"><form class="modal" id="talonario-form" data-talonario-id="${item?.id || ''}"><button type="button" class="modal-close">×</button><p class="eyebrow">ADMINISTRACION</p><h2>${item ? 'Enviar talonario' : 'Registrar talonario'}</h2>
-    <label class="input-label">Tipo<select class="field" name="type" required><option value="REMISION" ${item?.type === 'REMISION' ? 'selected' : ''}>Remisiones</option><option value="RECIBO" ${item?.type === 'RECIBO' ? 'selected' : ''}>Recibos</option></select></label>
+  return `<div class="modal-backdrop"><form class="modal" id="talonario-form" data-talonario-id="${escapeHtml(item?.id || '')}"><button type="button" class="modal-close">×</button><p class="eyebrow">ADMINISTRACION</p><h2>${item ? 'Enviar talonario' : 'Registrar talonario'}</h2>
+    <label class="input-label">Tipo<select class="field" name="type" required><option value="REMISION" ${selectedType === 'REMISION' ? 'selected' : ''}>Remisiones</option><option value="RECIBO" ${selectedType === 'RECIBO' ? 'selected' : ''}>Recibos</option></select></label>
     <div class="input-label"><span>Proximo talonario disponible</span><strong data-talonario-next>${nextRange}</strong></div>
-    <input type="hidden" name="startNumber" value="${next?.startNumber || ''}"><input type="hidden" name="endNumber" value="${next?.endNumber || ''}">
+    <input type="hidden" name="startNumber" value="${escapeHtml(next?.startNumber || '')}"><input type="hidden" name="endNumber" value="${escapeHtml(next?.endNumber || '')}">
     <label class="input-label">Destino<select class="field" name="destinationStoreId" required>${stores}</select></label>
     <button class="primary wide" ${!item && !next ? 'disabled' : ''}>${item ? 'Registrar envio' : 'Enviar'}</button></form></div>`;
 }
